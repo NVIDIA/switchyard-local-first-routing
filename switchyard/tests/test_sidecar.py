@@ -51,10 +51,16 @@ def test_a_sidecar_too_busy_for_the_probe_does_not_get_a_second_beside_it(monkey
 
 
 def test_a_second_sidecar_cannot_take_the_port_of_one_serving():
-    first = sidecar.SidecarHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    def tap(port):
+        return sidecar.TapServer(
+            port, token="t", tier_route_key="k", local_base_url="http://127.0.0.1:1/v1",
+            cloud_base_url="https://cloud.example/v1", monitor=None, presets=lambda name: None,
+        )
+
+    first = tap(0)
     try:
         with pytest.raises(OSError):
-            sidecar.SidecarHTTPServer(("127.0.0.1", first.server_port), BaseHTTPRequestHandler)
+            tap(first.port)
     finally:
         first.server_close()
 
