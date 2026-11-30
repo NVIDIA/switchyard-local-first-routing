@@ -92,21 +92,28 @@ def _stall_message(seconds: int) -> str:
     return f"the cloud model sent nothing for {seconds} s"
 
 
-def _user_query(content: Any) -> bool:
-    """Whether a user message's content gives a chat template a query: text, or a non-text part such as an image."""
+def _text(content: Any) -> str:
     if isinstance(content, str):
-        return bool(content.strip())
-    return isinstance(content, list) and any(
-        isinstance(part, dict) and (part.get("type") != "text" or str(part.get("text") or "").strip())
-        for part in content
-    )
+        return content
+    if isinstance(content, list):
+        return "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+    return ""
+
+
+def _user_query(content: Any) -> bool:
+    """Whether a user message's content gives a chat template a query: a non-text part such as an image, or
+    text that is not wholly one ``<tool_response>`` block, which Qwen's template reads as a tool result."""
+    if isinstance(content, list) and any(isinstance(part, dict) and part.get("type") != "text" for part in content):
+        return True
+    text = _text(content).strip()
+    return bool(text) and not (text.startswith("<tool_response>") and text.endswith("</tool_response>"))
 
 
 def ensure_user_query(body: Dict[str, Any]) -> bool:
     """Gives a Chat Completions conversation with no user query one, asking the model to continue.
 
     Ollama and Qwen's chat templates refuse such a conversation (HTTP 500 "no user query found in
-    messages"). A trailing empty user message takes the text, so no two user messages are adjacent.
+    messages"). A trailing user message takes the text after its own, so no two user messages are adjacent.
     """
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages or any(
@@ -116,7 +123,8 @@ def ensure_user_query(body: Dict[str, Any]) -> bool:
         return False
     last = messages[-1]
     if isinstance(last, dict) and last.get("role") == "user":
-        last["content"] = CONTINUE_PROMPT
+        earlier = _text(last.get("content")).strip()
+        last["content"] = f"{earlier}\n\n{CONTINUE_PROMPT}" if earlier else CONTINUE_PROMPT
     else:
         messages.append({"role": "user", "content": CONTINUE_PROMPT})
     return True
