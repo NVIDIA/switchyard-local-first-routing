@@ -75,6 +75,7 @@ _COMPLETION_PATHS = ("/chat/completions", "/v1/messages", "/responses")
 # Responses stream events that carry generated output: text, thinking and its summary, tool-call arguments.
 _STREAMED_RESPONSES_DELTAS = (".output_text.delta", ".reasoning_text.delta", ".reasoning_summary_text.delta",
                               ".function_call_arguments.delta")
+CONTINUE_PROMPT = "Continue from where you left off."
 # ``(preset name, route model id)`` a request's ``model`` selects, or None for an unknown model.
 PresetResolver = Callable[[Any], Optional[Tuple[str, str]]]
 
@@ -89,6 +90,36 @@ def _matches(supplied: str, key: str) -> bool:
 
 def _stall_message(seconds: int) -> str:
     return f"the cloud model sent nothing for {seconds} s"
+
+
+def _user_query(content: Any) -> bool:
+    """Whether a user message's content gives a chat template a query: text, or a non-text part such as an image."""
+    if isinstance(content, str):
+        return bool(content.strip())
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and (part.get("type") != "text" or str(part.get("text") or "").strip())
+        for part in content
+    )
+
+
+def ensure_user_query(body: Dict[str, Any]) -> bool:
+    """Gives a Chat Completions conversation with no user query one, asking the model to continue.
+
+    Ollama and Qwen's chat templates refuse such a conversation (HTTP 500 "no user query found in
+    messages"). A trailing empty user message takes the text, so no two user messages are adjacent.
+    """
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages or any(
+        isinstance(message, dict) and message.get("role") == "user" and _user_query(message.get("content"))
+        for message in messages
+    ):
+        return False
+    last = messages[-1]
+    if isinstance(last, dict) and last.get("role") == "user":
+        last["content"] = CONTINUE_PROMPT
+    else:
+        messages.append({"role": "user", "content": CONTINUE_PROMPT})
+    return True
 
 
 def _completed(response: Optional[Dict[str, Any]]) -> Tuple[int, bytes]:
@@ -600,6 +631,9 @@ class _Handler(BaseHTTPRequestHandler):
                     raw = json.dumps(body).encode()
             except Exception as error:  # Hermes without these internals: send the request as it came
                 logger.debug("switchyard tap: no tier guidance added: %s", error)
+        if call is not None and upstream_path.endswith("/chat/completions") and ensure_user_query(body):
+            logger.debug("switchyard tap: the %s tier's request had no user message; one asks it to continue", route)
+            raw = json.dumps(body).encode()
         assemble = (
             route in self.server.stream_only and is_completion
             and upstream_path.endswith("/responses") and body.get("stream") is not True

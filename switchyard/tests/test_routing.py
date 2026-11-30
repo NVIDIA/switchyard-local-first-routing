@@ -294,6 +294,23 @@ def test_the_single_tier_models_left_out_of_the_picker_skip_routing_and_are_no_e
     assert escalation.since(state, "switchyard/only-capable", 0)["changes"] == []
 
 
+@pytest.mark.parametrize("messages", [
+    [{"role": "system", "content": "You are Hermes."},
+     {"role": "assistant", "content": None, "tool_calls": [
+         {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+     {"role": "tool", "tool_call_id": "c1", "content": "file text"}],
+    [{"role": "system", "content": "You are Hermes."}, {"role": "user", "content": []}],
+], ids=["no user message", "empty user message"])
+def test_a_conversation_with_no_user_query_reaches_the_tier_with_one(vgr, messages):
+    cfg, client, local, _ = vgr
+    only_local = next(model for model, tier in sy_settings.PIN_MODELS.items() if tier == "local")
+    response = client.post("/chat/completions", json={"model": only_local, "messages": messages})
+    assert response.status_code == 200
+    sent = local.requests[-1]["body"]["messages"]
+    assert sent[-1] == {"role": "user", "content": tap.CONTINUE_PROMPT}
+    assert not any(a["role"] == b["role"] == "user" for a, b in zip(sent, sent[1:]))
+
+
 def test_the_turn_counts_a_streaming_drafts_tokens_before_it_ends(vgr):
     cfg, client, local, _ = vgr
     local.midstream = threading.Event()
