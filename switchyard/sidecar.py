@@ -34,7 +34,7 @@ from . import stages
 from .decisions import LogFollower
 from .monitor import Monitor
 from .runtime import RuntimeMissing
-from .tap import TapServer
+from .tap import SidecarHTTPServer, TapServer
 
 logger = logging.getLogger(__name__)
 
@@ -1022,8 +1022,20 @@ def serve(cfg: Optional[sy_settings.SwitchyardSettings] = None) -> int:
         tap.server_close()
         for each in servers:
             each.close()
-        (directory / "sidecar.json").unlink(missing_ok=True)
+        _drop_record(directory)
     return 0
+
+
+def _drop_record(directory: Path) -> None:
+    """Removes ``sidecar.json`` unless it names another process: a sidecar that started while this one
+    shut down, whose record would otherwise go and leave nothing able to stop it."""
+    record = directory / "sidecar.json"
+    try:
+        if json.loads(record.read_text(encoding="utf-8")).get("pid") != os.getpid():
+            return
+    except (OSError, ValueError, AttributeError):
+        pass
+    record.unlink(missing_ok=True)
 
 
 def may_read_images_later(cfg: sy_settings.SwitchyardSettings, omit: frozenset) -> bool:
@@ -1060,7 +1072,7 @@ def _serve_refusal(cfg: sy_settings.SwitchyardSettings, token: str, refusal: str
 
     Hermes then ends the turn with the reason at once, instead of retrying a port nothing answers.
     """
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from http.server import BaseHTTPRequestHandler
 
     stop = threading.Event()
     expected = f"Bearer {token}".encode()
@@ -1097,8 +1109,7 @@ def _serve_refusal(cfg: sy_settings.SwitchyardSettings, token: str, refusal: str
 
         do_GET = do_POST = _handle
 
-    server = ThreadingHTTPServer(("127.0.0.1", cfg.port), Refusal)
-    server.daemon_threads = True
+    server = SidecarHTTPServer(("127.0.0.1", cfg.port), Refusal)
     thread = threading.Thread(target=server.serve_forever, name="switchyard-refusal", daemon=True)
     thread.start()
     directory = state_dir()
@@ -1118,8 +1129,7 @@ def _serve_refusal(cfg: sy_settings.SwitchyardSettings, token: str, refusal: str
             except sy_settings.SettingsError:
                 pass
     finally:
-        # Before the port frees, so it cannot remove the record of the sidecar that replaces it.
-        (directory / "sidecar.json").unlink(missing_ok=True)
+        _drop_record(directory)
         server.shutdown()
         server.server_close()
     return 0
@@ -1235,6 +1245,14 @@ def ensure_running(cfg: Optional[sy_settings.SwitchyardSettings] = None) -> bool
     if recorded is not None and recorded != cfg.port:
         # Its record is about to be overwritten, after which nothing could find it to stop it.
         stop(dataclasses.replace(cfg, port=recorded))
+    deadline = time.monotonic() + _STARTUP_TIMEOUT_S
+    # A sidecar busy with a request can miss the probe; a second one started beside it cannot bind.
+    while listening(cfg):
+        if health(cfg):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
     ensure_token()
     spawn_detached(_serve_argv(), state_dir() / "sidecar.log", env=_serve_env())
     deadline = time.monotonic() + _STARTUP_TIMEOUT_S
@@ -1399,6 +1417,10 @@ def stop(cfg: Optional[sy_settings.SwitchyardSettings] = None) -> bool:
     if _stopped_within(cfg, 5.0):
         return True
     _kill_recorded()
+    # One whose record a sidecar started beside it removed still names itself.
+    answering = (health(cfg) or {}).get("pid")
+    if isinstance(answering, int):
+        _kill_recorded(answering)
     return _stopped_within(cfg, 3.0)
 
 

@@ -347,9 +347,14 @@ class _HangUp:
                 pass
 
 
-class TapServer(ThreadingHTTPServer):
+class SidecarHTTPServer(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR lets a second sidecar bind a port the first still serves, and the
+    # two then split its connections, so stopping one leaves the other answering.
+    allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
 
+
+class TapServer(SidecarHTTPServer):
     def __init__(
         self,
         port: int,

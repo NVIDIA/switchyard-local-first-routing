@@ -6,6 +6,10 @@
 from __future__ import annotations
 
 import json
+import os
+from http.server import BaseHTTPRequestHandler
+
+import pytest
 
 from plugins.switchyard import settings as sy_settings
 from plugins.switchyard import sidecar
@@ -27,11 +31,56 @@ def test_a_sidecar_on_an_older_port_is_stopped_before_the_new_one_starts(monkeyp
     monkeypatch.setattr(sidecar, "stop", lambda cfg: stopped.append(cfg.port) or True)
     monkeypatch.setattr(sidecar, "spawn_detached", lambda *args, **kwargs: spawned.append(args) or up.add(4211))
     monkeypatch.setattr(sidecar, "health", lambda cfg, timeout=1.0: {"switchyard": True} if cfg.port in up else None)
+    monkeypatch.setattr(sidecar, "listening", lambda cfg: cfg.port in up)
     monkeypatch.setattr(sidecar, "ensure_token", lambda: "token")
 
     assert sidecar.ensure_running(_settings(4211))
     assert stopped == [4110]
     assert len(spawned) == 1
+
+
+def test_a_sidecar_too_busy_for_the_probe_does_not_get_a_second_beside_it(monkeypatch):
+    answers = iter([None, None, {"switchyard": True}])
+    monkeypatch.setattr(sidecar, "refusing", lambda cfg, timeout=1.0: None)
+    monkeypatch.setattr(sidecar, "listening", lambda cfg: True)
+    monkeypatch.setattr(sidecar, "health", lambda cfg, timeout=1.0: next(answers))
+    monkeypatch.setattr(sidecar.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(sidecar, "spawn_detached", lambda *args, **kwargs: pytest.fail("spawned a second sidecar"))
+
+    assert sidecar.ensure_running(_settings(4110))
+
+
+def test_a_second_sidecar_cannot_take_the_port_of_one_serving():
+    first = sidecar.SidecarHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    try:
+        with pytest.raises(OSError):
+            sidecar.SidecarHTTPServer(("127.0.0.1", first.server_port), BaseHTTPRequestHandler)
+    finally:
+        first.server_close()
+
+
+def test_a_sidecar_shutting_down_leaves_the_record_of_the_one_that_replaced_it():
+    directory = sidecar.state_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    record = directory / "sidecar.json"
+    record.write_text(json.dumps({"pid": os.getpid() + 1, "port": 4110}), encoding="utf-8")
+    sidecar._drop_record(directory)
+    assert record.exists()
+
+    record.write_text(json.dumps({"pid": os.getpid(), "port": 4110}), encoding="utf-8")
+    sidecar._drop_record(directory)
+    assert not record.exists()
+
+
+def test_stop_ends_a_sidecar_whose_record_is_gone(monkeypatch):
+    killed = []
+    monkeypatch.setattr(sidecar.httpx, "post", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sidecar, "_stopped_within", lambda cfg, seconds: 77 in killed)
+    monkeypatch.setattr(sidecar, "health", lambda cfg, timeout=1.0: {"switchyard": True, "pid": 77})
+    monkeypatch.setattr(sidecar, "_kill_recorded", lambda pid=None: killed.append(pid) and False)
+
+    assert sidecar.stop(_settings(4110)) is True
+    assert killed == [None, 77]
 
 
 def test_a_restart_does_not_pass_off_the_old_sidecar_as_its_replacement(monkeypatch):
