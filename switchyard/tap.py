@@ -75,7 +75,7 @@ _COMPLETION_PATHS = ("/chat/completions", "/v1/messages", "/responses")
 # Responses stream events that carry generated output: text, thinking and its summary, tool-call arguments.
 _STREAMED_RESPONSES_DELTAS = (".output_text.delta", ".reasoning_text.delta", ".reasoning_summary_text.delta",
                               ".function_call_arguments.delta")
-CONTINUE_PROMPT = "Continue from where you left off."
+CONTINUE_PROMPT = "Continue the task using the tool results above."
 # ``(preset name, route model id)`` a request's ``model`` selects, or None for an unknown model.
 PresetResolver = Callable[[Any], Optional[Tuple[str, str]]]
 
@@ -100,29 +100,42 @@ def _text(content: Any) -> str:
     return ""
 
 
+def _tool_results(content: Any) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and part.get("type") == "tool_result" for part in content)
+
+
 def _user_query(content: Any) -> bool:
-    """Whether a user message's content gives a chat template a query: a non-text part such as an image, or
-    text that is not wholly one ``<tool_response>`` block, which Qwen's template reads as a tool result."""
-    if isinstance(content, list) and any(isinstance(part, dict) and part.get("type") != "text" for part in content):
+    """Whether a user message's content gives a chat template a query: anything but tool results, which are
+    Anthropic ``tool_result`` blocks or text wholly in one ``<tool_response>`` block, as Qwen's template reads
+    it. An empty message counts: the templates accept one."""
+    if isinstance(content, list) and any(
+        isinstance(part, dict) and part.get("type") not in ("text", "input_text", "tool_result") for part in content
+    ):
         return True
     text = _text(content).strip()
-    return bool(text) and not (text.startswith("<tool_response>") and text.endswith("</tool_response>"))
+    if not text:
+        return not _tool_results(content)
+    return not (text.startswith("<tool_response>") and text.endswith("</tool_response>"))
 
 
 def ensure_user_query(body: Dict[str, Any]) -> bool:
-    """Gives a Chat Completions conversation with no user query one, asking the model to continue.
+    """Gives a conversation with no user query one, asking the model to continue.
 
     Ollama and Qwen's chat templates refuse such a conversation (HTTP 500 "no user query found in
-    messages"). A trailing user message takes the text after its own, so no two user messages are adjacent.
+    messages"), whichever format reaches the server. A trailing user message takes the text after its own,
+    so no two user messages are adjacent.
     """
-    messages = body.get("messages")
+    messages = body.get("input" if "input" in body else "messages")
     if not isinstance(messages, list) or not messages or any(
         isinstance(message, dict) and message.get("role") == "user" and _user_query(message.get("content"))
         for message in messages
     ):
         return False
     last = messages[-1]
-    if isinstance(last, dict) and last.get("role") == "user":
+    if isinstance(last, dict) and _tool_results(last.get("content")):
+        last["content"].append({"type": "text", "text": CONTINUE_PROMPT})
+    elif isinstance(last, dict) and last.get("role") == "user":
         earlier = _text(last.get("content")).strip()
         last["content"] = f"{earlier}\n\n{CONTINUE_PROMPT}" if earlier else CONTINUE_PROMPT
     else:
@@ -639,7 +652,7 @@ class _Handler(BaseHTTPRequestHandler):
                     raw = json.dumps(body).encode()
             except Exception as error:  # Hermes without these internals: send the request as it came
                 logger.debug("switchyard tap: no tier guidance added: %s", error)
-        if call is not None and upstream_path.endswith("/chat/completions") and ensure_user_query(body):
+        if call is not None and ensure_user_query(body):
             logger.debug("switchyard tap: the %s tier's request had no user message; one asks it to continue", route)
             raw = json.dumps(body).encode()
         assemble = (
