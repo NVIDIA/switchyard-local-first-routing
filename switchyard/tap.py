@@ -347,9 +347,14 @@ class _HangUp:
                 pass
 
 
-class TapServer(ThreadingHTTPServer):
+class SidecarHTTPServer(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR lets a second sidecar bind a port the first still serves, and the
+    # two then split its connections, so stopping one leaves the other answering.
+    allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
 
+
+class TapServer(SidecarHTTPServer):
     def __init__(
         self,
         port: int,
@@ -365,6 +370,12 @@ class TapServer(ThreadingHTTPServer):
         tier_credentials: Optional[Mapping[str, Mapping[str, str]]] = None,
         stream_only: Iterable[str] = (),
     ) -> None:
+        # Before the bind, whose failure calls server_close, which closes them.
+        timeout = httpx.Timeout(connect=15.0, read=None, write=60.0, pool=None)
+        self.client = httpx.Client(timeout=timeout)
+        # A pooled connection is only reachable once its response headers arrive; a fresh one
+        # can be shut while the upstream is still working on a response it has not started.
+        self.loopback_client = httpx.Client(timeout=timeout, limits=httpx.Limits(max_keepalive_connections=0))
         super().__init__(("127.0.0.1", port), _Handler)
         self.token = token
         self.tier_route_key = tier_route_key
@@ -382,11 +393,6 @@ class TapServer(ThreadingHTTPServer):
         self.drafts = _Drafts()
         self._requests: Dict[str, Optional[int]] = {}  # in-flight front request id -> its turn id
         self._requests_lock = threading.Lock()
-        timeout = httpx.Timeout(connect=15.0, read=None, write=60.0, pool=None)
-        self.client = httpx.Client(timeout=timeout)
-        # A pooled connection is only reachable once its response headers arrive; a fresh one
-        # can be shut while the upstream is still working on a response it has not started.
-        self.loopback_client = httpx.Client(timeout=timeout, limits=httpx.Limits(max_keepalive_connections=0))
 
     @property
     def port(self) -> int:
