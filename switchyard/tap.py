@@ -37,7 +37,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import failure, guidance, stages
+from . import failure, guidance, stages, thinking
 from .initiator import REQUEST_ID_HEADER as HERMES_REQUEST_HEADER
 from .monitor import CLIENT_CLOSED, Monitor
 
@@ -169,6 +169,8 @@ class _Accumulator:
         # What a stream has sent so far, thinking and tool-call arguments included, for its live token count.
         self._streamed_chars = 0
         self._streamed_deltas = 0
+        # Takes each piece of a stream's reasoning that comes before any answer text or tool call.
+        self.on_thinking: Optional[Callable[[str], None]] = None
 
     @property
     def text(self) -> str:
@@ -184,6 +186,15 @@ class _Accumulator:
         if isinstance(piece, str) and piece:
             self._streamed_chars += len(piece)
             self._streamed_deltas += 1
+
+    def _thinking(self, piece: Any) -> None:
+        if self.on_thinking is None or not isinstance(piece, str) or not piece or self.text_parts or self.tool_call:
+            return
+        try:
+            self.on_thinking(piece)
+        except Exception:  # showing the thinking is a courtesy; the draft must still reach Switchyard
+            logger.warning("switchyard tap: relaying the draft's thinking failed", exc_info=True)
+            self.on_thinking = None
 
     def feed_json(self, raw: bytes) -> None:
         try:
@@ -221,6 +232,8 @@ class _Accumulator:
         kind = str(event.get("type"))
         if kind.endswith(_STREAMED_RESPONSES_DELTAS):
             self._streamed(event.get("delta"))
+        if kind.endswith((".reasoning_text.delta", ".reasoning_summary_text.delta")):
+            self._thinking(event.get("delta"))
         if kind == "response.output_text.delta" and isinstance(event.get("delta"), str):
             self.text_parts.append(event["delta"])
         elif kind == "response.output_item.added" and (event.get("item") or {}).get("type") == "function_call":
@@ -256,6 +269,8 @@ class _Accumulator:
         elif kind == "content_block_delta":
             delta = event.get("delta") or {}
             self._streamed(delta.get("text") or delta.get("thinking") or delta.get("partial_json"))
+            if delta.get("type") == "thinking_delta":
+                self._thinking(delta.get("thinking"))
             if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
                 self.text_parts.append(delta["text"])
         elif kind == "message_delta":
@@ -292,6 +307,7 @@ class _Accumulator:
                 delta = choice.get("delta") or {}
                 for key in ("content", "reasoning_content", "reasoning"):
                     self._streamed(delta.get(key))
+                self._thinking(delta.get("reasoning_content") or delta.get("reasoning"))
                 for tool_call in delta.get("tool_calls") or ():
                     if isinstance(tool_call, dict):
                         self._streamed((tool_call.get("function") or {}).get("arguments"))
@@ -444,6 +460,7 @@ class TapServer(SidecarHTTPServer):
         self.presets = presets
         self.drafts = _Drafts()
         self._requests: Dict[str, Optional[int]] = {}  # in-flight front request id -> its turn id
+        self._live: Dict[str, thinking.Live] = {}  # in-flight front request id -> its thinking relay
         self._requests_lock = threading.Lock()
 
     @property
@@ -464,16 +481,24 @@ class TapServer(SidecarHTTPServer):
 
         return frozenset(pin_preset(tier).name for tier in PIN_TARGETS)
 
-    def open_request(self, turn_id: Optional[int]) -> str:
+    def open_request(self, turn_id: Optional[int], live: Optional[thinking.Live] = None) -> str:
         """A single-use id for one front request; its tier calls must carry it until :meth:`close_request`."""
         request_id = secrets.token_urlsafe(32)
         with self._requests_lock:
             self._requests[request_id] = turn_id
+            if live is not None:
+                self._live[request_id] = live
         return request_id
 
     def close_request(self, request_id: str) -> None:
         with self._requests_lock:
             self._requests.pop(request_id, None)
+            self._live.pop(request_id, None)
+
+    def live_of(self, request_id: Optional[str]) -> Optional[thinking.Live]:
+        """The thinking relay of the in-flight front request a tier call carries the id of."""
+        with self._requests_lock:
+            return self._live.get(request_id) if request_id else None
 
     def is_open(self, request_id: Optional[str]) -> bool:
         with self._requests_lock:
@@ -661,6 +686,10 @@ class _Handler(BaseHTTPRequestHandler):
         if call is not None and ensure_user_query(body):
             logger.debug("switchyard tap: the %s tier's request had no user message; one asks it to continue", route)
             raw = json.dumps(body).encode()
+        relay = self.server.live_of(self.headers.get(REQUEST_ID_HEADER)) if call is not None else None
+        if relay is not None and route == "cloud" and call["stage"] == stages.CLOUD_SERVE:
+            relay.escalate({"escalated": True, "tier": "cloud", "model": monitor.cloud_model, "algorithm": "vgr",
+                            "why": monitor.escalation_why(tier_turn)})
         assemble = (
             route in self.server.stream_only and is_completion
             and upstream_path.endswith("/responses") and body.get("stream") is not True
@@ -686,8 +715,12 @@ class _Handler(BaseHTTPRequestHandler):
             headers = {k: v for k, v in headers.items() if k.lower() not in _CREDENTIAL_HEADERS}
         headers.update(credentials or {})
         request_id: Optional[str] = None
+        live: Optional[thinking.Live] = None
         if route == "front":
-            request_id = self.server.open_request(turn_id)
+            live_thinking = (monitor.presets.get(preset or "") or {}).get("live_thinking")
+            if live_thinking and body.get("stream") is True and upstream_path.endswith("/chat/completions"):
+                live = thinking.Live(self, body.get("model"))
+            request_id = self.server.open_request(turn_id, live)
             headers[REQUEST_ID_HEADER] = request_id
             headers[CORRELATION_HEADER] = f"{_TURN_PREFIX}{turn_id}" if turn_id is not None else "vgr-request"
         elif tier_turn is not None:
@@ -727,6 +760,12 @@ class _Handler(BaseHTTPRequestHandler):
                 status = response.status_code
                 served_model = response.headers.get(SELECTED_MODEL_HEADER)
                 content_type = response.headers.get("content-type", "")
+                if live is not None and live.take_over():
+                    headers_sent = True
+                    status, delivered = self._answer_live(live, response, status, served_model, body, turn_id,
+                                                          accumulator)
+                    hang_up.finish()
+                    return
                 # The Codex backend sends its streams with no Content-Type.
                 streaming = "text/event-stream" in content_type or (
                     route in self.server.stream_only and is_completion and status < 400 and not content_type
@@ -768,6 +807,9 @@ class _Handler(BaseHTTPRequestHandler):
                         self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
+                    drafting = relay is not None and route == "local" and call["stage"] == stages.LOCAL_DRAFT
+                    if drafting and status == 200 and relay.claim():
+                        accumulator.on_thinking = relay.relay
                     for chunk in response.iter_bytes():
                         accumulator.feed_sse(chunk)
                         if call is not None:
@@ -809,7 +851,11 @@ class _Handler(BaseHTTPRequestHandler):
                 idle = route == "cloud" and isinstance(error, httpx.ReadTimeout)
                 if idle:
                     monitor.note_cloud_stall(tier_turn, int(_CLOUD_TIMEOUT.read))
-                if headers_sent:
+                if live is not None and live.take_over():
+                    status = status if headers_sent else 502
+                    message = f"upstream unavailable: {type(error).__name__}"
+                    live.fail(502, json.dumps({"error": {"message": message}}).encode())
+                elif headers_sent:
                     self.close_connection = True
                 else:
                     status = 502
@@ -821,10 +867,46 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             if request_id is not None:
                 self.server.close_request(request_id)
+            if live is not None:
+                live.finish()
             hang_up.finish()
             close_call(status)
             if turn_id is not None:
                 monitor.end_turn(turn_id, status=status, served_model=served_model or accumulator.model)
+
+    def _answer_live(self, live: thinking.Live, response: httpx.Response, status: int, served_model: Optional[str],
+                     body: Dict[str, Any], turn_id: Optional[int], accumulator: _Accumulator) -> Tuple[int, bool]:
+        """Send Switchyard's answer on the stream the draft's thinking opened: ``(status, delivered)``."""
+        monitor = self.server.monitor
+        if status >= 400 or "text/event-stream" not in response.headers.get("content-type", ""):
+            data = response.read()
+            if status < 400:
+                status, data = 502, json.dumps({"error": {"message": "Switchyard did not stream its answer"}}).encode()
+            elif failure.annotates(status):
+                refused = monitor.out_of_credits(turn_id)
+                data = failure.annotate(data, body, refused)
+                if refused:
+                    status = 402
+            live.fail(status, data)
+            return status, False
+        served_locally = monitor.served_tier(turn_id, served_model) == "local"
+        if live.escalated and served_locally:
+            live.note(thinking.FELL_BACK)
+        unshown = thinking.Unshown(live.shown if served_locally else "")
+        for event in thinking.events(response.iter_bytes()):
+            accumulator.feed_sse(event)
+            diverged = unshown.diverged
+            shown = unshown.event(event)
+            if unshown.diverged and not diverged and not live.escalated:
+                live.note(thinking.RETRIED)
+            if shown is not None:
+                live.send(shown)
+            if live.broken:
+                return CLIENT_CLOSED, False
+            if accumulator.ended:
+                break
+        live.end()
+        return status, accumulator.ended
 
     def _replay(self, call: Dict[str, Any], content_type: str, data: bytes) -> None:
         """Answer a local draft request with the reply the local tier gave the identical request."""
