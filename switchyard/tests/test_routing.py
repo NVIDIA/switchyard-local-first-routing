@@ -25,7 +25,7 @@ import pytest
 pytest.importorskip("switchyard_rust.server")
 
 from plugins.switchyard import settings as sy_settings  # noqa: E402
-from plugins.switchyard import escalation, providers, sidecar, stages, tap  # noqa: E402
+from plugins.switchyard import escalation, providers, sidecar, stages, tap, thinking  # noqa: E402
 from plugins.switchyard.tap import SELECTED_MODEL_HEADER  # noqa: E402
 
 from .mock_tiers import MockTier  # noqa: E402
@@ -491,6 +491,98 @@ def test_streamed_turn_is_relayed_and_accounted(vgr):
     turn = sidecar.fetch_state(cfg)["turns"][0]
     assert turn["stream"] is True
     assert turn["served_tier"] == "local"
+
+
+def _chat_stream(text: str) -> dict:
+    return {"model": sy_settings.DEFAULT_MODEL, "messages": [{"role": "user", "content": text}],
+            "stream": True, "stream_options": {"include_usage": True}}
+
+
+def _deltas(lines) -> list:
+    """The deltas of a Chat Completions stream's lines, up to its [DONE], which must come."""
+    deltas = []
+    for line in lines:
+        if line == "data: [DONE]":
+            return deltas
+        if line.startswith("data:"):
+            deltas.extend(choice["delta"] for choice in json.loads(line[5:])["choices"])
+    raise AssertionError(f"the stream ended without [DONE] after {deltas}")
+
+
+def _next_deltas(lines) -> list:
+    for line in lines:
+        if line.startswith("data:"):
+            return [choice["delta"] for choice in json.loads(line[5:])["choices"]]
+    raise AssertionError("the stream ended")
+
+
+def _said(deltas: list, key: str) -> str:
+    return "".join(d.get(key) or "" for d in deltas)
+
+
+def test_a_thinking_drafts_reasoning_streams_while_vgr_waits_on_it_and_shows_once(vgr, monkeypatch):
+    cfg, client, local, _ = vgr
+    monkeypatch.setattr(thinking, "KEEPALIVE_S", 0.2)
+    local.thinking = "Two and two make four."
+    local.midstream = threading.Event()  # holds the draft after its first piece of thinking
+    with client.stream("POST", "/chat/completions", json=_chat_stream("What is 2+2?")) as response:
+        assert response.status_code == 200
+        lines = response.iter_lines()
+        first = _next_deltas(lines)
+        assert first == [{"role": "assistant", "reasoning_content": "Two "}]
+        assert len(local.requests) == 1, "VGR went on before the draft finished"
+        assert _next_deltas(lines) == [{}], "no keepalive while the draft was held"
+        local.midstream.set()
+        deltas = [*first, *_deltas(lines)]
+    assert _said(deltas, "reasoning_content") == local.thinking
+    assert _said(deltas, "content") == local.answer
+    assert sidecar.fetch_state(cfg)["turns"][0]["served_tier"] == "local"
+
+
+def test_an_escalation_says_why_between_the_drafts_thinking_and_the_cloud_models(vgr):
+    cfg, client, local, cloud = vgr
+    local.thinking, cloud.thinking = "Maybe five.", "Carefully: four."
+    with client.stream("POST", "/chat/completions", json=_chat_stream("What is 2+2? REFUTE")) as response:
+        deltas = _deltas(response.iter_lines())
+    turn = sidecar.fetch_state(cfg)["turns"][0]
+    assert turn["served_tier"] == "cloud"
+    banner = f"\n\n--- Switchyard escalated this turn to {cfg.cloud.model}: {turn['why']['headline']}. ---\n\n"
+    assert _said(deltas, "reasoning_content") == local.thinking + banner + cloud.thinking
+    assert _said(deltas, "content") == cloud.answer
+    assert local.answer not in json.dumps(deltas)
+
+
+def test_when_the_cloud_fails_after_the_escalation_shows_the_drafts_answer_follows_unchecked(vgr):
+    cfg, client, local, cloud = vgr
+    local.thinking = "Maybe five."
+    cloud.serve_status = 500
+    with client.stream("POST", "/chat/completions", json=_chat_stream("What is 2+2? REFUTE")) as response:
+        deltas = _deltas(response.iter_lines())
+    reasoning = _said(deltas, "reasoning_content")
+    assert reasoning.startswith(local.thinking + "\n\n--- Switchyard escalated this turn")
+    assert reasoning.endswith(f"\n\n--- {thinking.FELL_BACK[:-1]}. ---\n\n")
+    assert reasoning.count(local.thinking) == 1
+    assert _said(deltas, "content") == local.answer
+    assert sidecar.fetch_state(cfg)["turns"][0]["served_tier"] == "local"
+
+
+def test_a_turn_that_fails_after_its_thinking_streamed_ends_the_stream_with_its_status(vgr):
+    from agent.error_classifier import classify_api_error
+    from openai import APIError, OpenAI
+
+    cfg, _, local, cloud = vgr
+    local.thinking = "Maybe five."
+    cloud.status = 401
+    sdk = OpenAI(base_url=cfg.front_base_url, api_key=TOKEN, max_retries=0)
+    reasoning = []
+    with pytest.raises(APIError) as failed:
+        for chunk in sdk.chat.completions.create(model=sy_settings.DEFAULT_MODEL, stream=True, messages=[
+                {"role": "user", "content": "What is 2+2? REFUTE"}]):
+            reasoning.extend(getattr(choice.delta, "reasoning_content", None) or "" for choice in chunk.choices)
+    assert "".join(reasoning).startswith(local.thinking)
+    assert classify_api_error(failed.value, provider=sy_settings.PROVIDER).status_code == 401
+    assert "mock tier failure" in str(failed.value)
+    assert sidecar.fetch_state(cfg)["turns"][0]["status"] == "http_401"
 
 
 def test_a_failed_turn_names_the_tool_calls_that_already_ran(vgr):

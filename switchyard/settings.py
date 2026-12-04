@@ -121,6 +121,9 @@ UPSTREAM_VGR_KEYS = {
 OPTIONAL_ROUTE_DEFAULTS = ("compact_handoff", "efficient_supports_attachments")
 # The VGR route key that lets the efficient tier attempt requests with images; set when its model reads them.
 LOCAL_ATTACHMENTS_KEY = "efficient_supports_attachments"
+# The route key, read by the plugin and never passed to Switchyard, that set false stops an active VGR
+# preset from showing the efficient model's thinking while VGR checks its draft.
+STREAM_THINKING_KEY = "stream_thinking"
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PROVIDER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,95}$")
 _PRIVATE_SUFFIXES = (".local", ".lan", ".home.arpa", ".internal")
@@ -583,6 +586,8 @@ def _preset(name: str, raw: Any, bounded_local: bool = False) -> Preset:
             raise SettingsError(f"switchyard.presets.{name}: VGR mode must be one of {', '.join(VGR_MODES)}")
         if mode == "active" and not route.get("active_approval"):
             raise SettingsError(f"switchyard.presets.{name}: VGR mode active requires active_approval (Switchyard's operator attestation)")
+        if not isinstance(route.get(STREAM_THINKING_KEY, True), bool):
+            raise SettingsError(f"switchyard.presets.{name}.options.{STREAM_THINKING_KEY} must be true or false")
     return preset
 
 
@@ -708,15 +713,22 @@ def compatibility_warnings(settings: SwitchyardSettings) -> List[str]:
     return notes
 
 
+def streams_thinking(algorithm: str, route: Mapping[str, Any]) -> bool:
+    """Whether the efficient model's thinking reaches Hermes before VGR decides: active VGR only, as no
+    other mode can serve the draft it belongs to."""
+    return algorithm == "vgr" and route.get("mode") == "active" and route.get(STREAM_THINKING_KEY) is not False
+
+
 def setup_note(algorithm: str, route: Mapping[str, Any]) -> Optional[str]:
     """What a new user should expect from ``algorithm`` before relying on it."""
     if algorithm != "vgr":
         return None
     seconds = int(route.get("deadline_seconds") or ALGORITHMS["vgr"].defaults["deadline_seconds"])
     wait = f"up to {seconds // 60} minute{'s' if seconds != 60 else ''}" if seconds % 60 == 0 else f"up to {seconds} seconds"
-    return (f"VGR checks each local answer before showing any of it, so a reply can take {wait} to appear, "
-            "with no text streaming in the meantime. Requests with images go to the cloud model unless the "
-            "local model can read images.")
+    meantime = ("; if the local model thinks, only its thinking streams in the meantime"
+                if streams_thinking(algorithm, route) else ", with no text streaming in the meantime")
+    return (f"VGR checks each local answer before showing any of it, so a reply can take {wait} to appear"
+            f"{meantime}. Requests with images go to the cloud model unless the local model can read images.")
 
 
 def _toml_value(value: Any) -> str:
@@ -780,7 +792,8 @@ def render_switchyard_toml(settings: SwitchyardSettings, *, with_credentials: bo
         if preset.algorithm == "vgr" and settings.local_reads_images:
             values.setdefault(LOCAL_ATTACHMENTS_KEY, True)
         route = {"id": preset.model, "type": preset.algorithm,
-                 **{k: v for k, v in values.items() if k not in omit or k in preset.options}}
+                 **{k: v for k, v in values.items()
+                    if k != STREAM_THINKING_KEY and (k not in omit or k in preset.options)}}
         if upstream_names and preset.algorithm == "vgr":
             route = {UPSTREAM_VGR_KEYS.get(key, key): value for key, value in route.items()}
         lines += _toml_table(f"routes.{preset.name}", route)

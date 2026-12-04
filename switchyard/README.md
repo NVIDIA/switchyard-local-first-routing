@@ -108,10 +108,16 @@ without VGR checks, unless they include images or you chose
 
 ## What to expect
 
-- **Replies don't stream.** VGR checks the local answer before showing any of
-  it, so a reply appears whole. Don't press Stop or resend while you wait; the
-  Monitor tab shows what VGR is doing. In a terminal, run
-  `hermes switchyard watch` in a second window to follow each step.
+- **Only the local model's thinking streams.** VGR checks the local answer
+  before showing any of it, so the answer or tool call appears whole. With a
+  local model that thinks, its thinking streams while VGR works; nobody has
+  checked it, and it may be wrong. If VGR sends the step to the cloud model, a
+  line in the thinking says so and why, and the cloud model's own thinking and
+  answer follow. Don't press Stop or resend while you wait; the Monitor tab
+  shows what VGR is doing. In a terminal, run `hermes switchyard watch` in a
+  second window to follow each step. To show nothing until VGR decides, run
+  `hermes switchyard configure vgr --set stream_thinking=false`. Presets in
+  shadow mode never stream it.
 - **No per-message time limit on the local model by default.** Each request
   gets up to 30 minutes before the cloud model takes it. See
   [Bound local thinking time](#bound-local-thinking-time).

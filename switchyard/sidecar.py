@@ -955,7 +955,8 @@ def serve(cfg: Optional[sy_settings.SwitchyardSettings] = None) -> int:
         local_model=cfg.local.model,
         cloud_model=cfg.cloud.model,
         presets={
-            p.name: {"algorithm": p.algorithm, "mode": p.vgr_mode, "route": p.route, "pinned": p in pins}
+            p.name: {"algorithm": p.algorithm, "mode": p.vgr_mode, "route": p.route, "pinned": p in pins,
+                     "live_thinking": sy_settings.streams_thinking(p.algorithm, p.route)}
             for p in (*cfg.presets, *pins)
         },
         default_preset=cfg.default_preset,
