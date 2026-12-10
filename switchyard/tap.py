@@ -40,6 +40,7 @@ import httpx
 from . import failure, guidance, stages
 from .initiator import REQUEST_ID_HEADER as HERMES_REQUEST_HEADER
 from .monitor import CLIENT_CLOSED, Monitor
+from .settings import OPENSHELL_HOST
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +61,7 @@ _HOP_BY_HOP = frozenset({
     "transfer-encoding", "upgrade", "host", "content-length", "accept-encoding", "content-encoding",
 })
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
-# OpenShell sandboxes reach a host loopback listener under this name; it may reach only the model API.
-_OPENSHELL_HOST = "host.openshell.internal"
+# All an OpenShell sandbox may reach under OPENSHELL_HOST.
 _MODEL_API_PATHS = frozenset({
     "/front/v1/models", "/front/v1/chat/completions", "/front/v1/messages", "/front/v1/responses",
 })
@@ -572,7 +572,7 @@ class _Handler(BaseHTTPRequestHandler):
         if self.headers.get("origin"):
             return False
         host = (self.headers.get("host") or "").lower()
-        if host == f"{_OPENSHELL_HOST}:{self.server.port}":
+        if host == f"{OPENSHELL_HOST}:{self.server.port}":
             return urlsplit(self.path).path in _MODEL_API_PATHS
         return host.rsplit(":", 1)[0] in _LOOPBACK_HOSTS
 

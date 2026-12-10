@@ -131,16 +131,20 @@ def _tier_source(args: argparse.Namespace, name: str) -> Optional[str]:
     return None
 
 
+_SANDBOX_FRONT = f"http://{sy_settings.OPENSHELL_HOST}:"
+
+
 def _uses_switchyard(provider: Any, base_url: Any) -> bool:
     if str(provider or "") == sy_settings.PROVIDER:
         return True
-    return "/front/v1" in str(base_url or "") and str(base_url).startswith("http://127.0.0.1:")
+    return "/front/v1" in str(base_url or "") and str(base_url).startswith(("http://127.0.0.1:", _SANDBOX_FRONT))
 
 
 def _on_pre_api_request(provider: Any = None, base_url: Any = None, **_: Any) -> None:
     """Bring the sidecar up before a Switchyard request needs it."""
     global _health_checked_at
-    if not _uses_switchyard(provider, base_url):
+    # A sandbox's requests go to its host's sidecar, which only the host can start.
+    if not _uses_switchyard(provider, base_url) or str(base_url or "").startswith(_SANDBOX_FRONT):
         return
     with _health_lock:
         if time.monotonic() - _health_checked_at < _HEALTH_CACHE_S:
@@ -250,11 +254,14 @@ def _on_llm_request(request: Any = None, provider: Any = None, base_url: Any = N
     ``x-initiator: user|agent``, so VGR knows when a person asked something new."""
     unmarked = escalation.unmark_request(request)
     if _uses_switchyard(provider, base_url):
-        from . import initiator
+        from . import initiator, tap
 
         marked = initiator.mark_request(unmarked or request, turn_id=turn_id, api_request_id=api_request_id,
-                                        session_id=session_id)
-        if marked is not None:
+                                        session_id=session_id) or unmarked or request
+        if isinstance(marked, dict):
+            # The Switchyard provider profile's headers, for a request that reaches the sidecar under a custom provider.
+            profile = {tap.CLIENT_HEADER: tap.HERMES_CLIENT, **({tap.SESSION_HEADER: str(session_id)} if session_id else {})}
+            marked = {**marked, "extra_headers": {**profile, **(marked.get("extra_headers") or {})}}
             return {"request": marked, "source": "switchyard", "reason": initiator.HEADER}
     return None if unmarked is None else {"request": unmarked, "source": "switchyard", "reason": escalation.DIRECTIVE}
 
@@ -285,7 +292,7 @@ def _start_early() -> None:
         try:
             model = sidecar._load_config().get("model") or {}
             if isinstance(model, dict) and str(model.get("provider") or "") == sy_settings.PROVIDER:
-                _on_pre_api_request(provider=sy_settings.PROVIDER)
+                _on_pre_api_request(provider=sy_settings.PROVIDER, base_url=model.get("base_url"))
         except Exception:
             logger.warning("Switchyard sidecar did not start early", exc_info=True)
         finally:

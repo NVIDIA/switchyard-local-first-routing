@@ -41,6 +41,8 @@ TOKEN_ENV = "SWITCHYARD_API_KEY"
 # Set only inside the sidecar process: the key Switchyard sends on its calls to the tap's tier routes.
 TIER_ROUTE_KEY_ENV = "SWITCHYARD_TIER_ROUTE_KEY"
 DEFAULT_PORT = 4110
+# OpenShell's name for host loopback inside its sandboxes: a sandboxed Hermes reaches the host's sidecar under it.
+OPENSHELL_HOST = "host.openshell.internal"
 TIERS = ("local", "cloud")
 # What each tier does in a route, for display; the config keys stay ``local`` and ``cloud``.
 ROLES = {"local": "efficient", "cloud": "capable"}
