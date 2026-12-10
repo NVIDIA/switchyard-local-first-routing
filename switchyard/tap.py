@@ -60,6 +60,11 @@ _HOP_BY_HOP = frozenset({
     "transfer-encoding", "upgrade", "host", "content-length", "accept-encoding", "content-encoding",
 })
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
+# OpenShell sandboxes reach a host loopback listener under this name; it may reach only the model API.
+_OPENSHELL_HOST = "host.openshell.internal"
+_MODEL_API_PATHS = frozenset({
+    "/front/v1/models", "/front/v1/chat/completions", "/front/v1/messages", "/front/v1/responses",
+})
 _MAX_BODY_BYTES = 64 * 1024 * 1024
 # How long the cloud tier may send nothing, before its first byte or between two, before the tap
 # gives up on it. Hermes waits as long as a VGR decision can take, so nothing else would end a
@@ -566,8 +571,10 @@ class _Handler(BaseHTTPRequestHandler):
         # this loopback proxy is a web page, and a loopback Host blocks DNS rebinding.
         if self.headers.get("origin"):
             return False
-        host = (self.headers.get("host") or "").rsplit(":", 1)[0].lower()
-        return host in _LOOPBACK_HOSTS
+        host = (self.headers.get("host") or "").lower()
+        if host == f"{_OPENSHELL_HOST}:{self.server.port}":
+            return urlsplit(self.path).path in _MODEL_API_PATHS
+        return host.rsplit(":", 1)[0] in _LOOPBACK_HOSTS
 
     def _authorized(self, route: str) -> bool:
         """Whether the request carries its route's key; an unknown route passes, to get its 404."""

@@ -574,6 +574,21 @@ def test_front_door_rejects_unauthenticated_and_browser_callers(vgr):
     assert local.requests == []
 
 
+def test_an_openshell_sandbox_reaches_the_model_api_and_nothing_else(vgr):
+    cfg, client, local, _ = vgr
+    sandbox = {"Host": f"host.openshell.internal:{cfg.port}"}
+    assert client.get("/models", headers=sandbox).status_code == 200
+    payload = {"model": "switchyard/vgr", "messages": [{"role": "user", "content": "What is 2+2?"}]}
+    assert client.post("/chat/completions", json=payload, headers=sandbox).status_code == 200
+    assert local.requests
+    assert httpx.get(f"{cfg.front_base_url}/models", headers=sandbox).status_code == 401
+    for headers in ({**sandbox, "Origin": "https://evil.example"}, {"Host": f"host.openshell.internal:{cfg.port + 1}"},
+                    {"Host": "host.openshell.internal"}):
+        assert client.get("/models", headers=headers).status_code == 403
+    for path in ("/monitor/state", "/local/chat/completions", "/cloud/chat/completions"):
+        assert client.get(f"{cfg.tap_url}{path}", headers=sandbox).status_code == 403
+
+
 @pytest.mark.parametrize("vgr", [None, "provider"], indirect=True)
 def test_tier_routes_take_only_switchyards_key(vgr):
     cfg, _, _, cloud = vgr
