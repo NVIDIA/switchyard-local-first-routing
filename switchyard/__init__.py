@@ -576,6 +576,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print(json.dumps(state, indent=2))
         return 0 if state else 1
     if not state:
+        elsewhere = sidecar.elsewhere_problem()
+        if elsewhere:
+            print(f"{sy_settings.PRODUCT_LABEL}: {elsewhere}")
+            return 1
         problem = sidecar.startup_problem(cfg)
         if problem and sidecar.refusing(cfg):
             print(f"{sy_settings.PRODUCT_LABEL} sidecar on {cfg.tap_url} refuses every request.\n  {problem}")
@@ -626,6 +630,10 @@ def _cmd_watch() -> int:
     from . import sidecar
 
     cfg = sidecar.load_settings()
+    elsewhere = sidecar.elsewhere_problem()
+    if elsewhere and sidecar.fetch_state(cfg) is None:
+        print(f"{sy_settings.PRODUCT_LABEL}: {elsewhere}")
+        return 1
     print(f"Watching {sy_settings.PRODUCT_LABEL} on {cfg.tap_url}; press Ctrl+C to stop.")
     shown: Any = None
     # Turns shown but not yet finished; turns running at once take turns as the current one.
@@ -694,11 +702,21 @@ def _turn_tokens(tokens: Optional[Mapping[str, Any]]) -> str:
     return f"{tokens.get('prompt', 0)} in / {tokens.get('completion', 0)} out tokens"
 
 
+# The subcommands that start the sidecar or write its settings and token; refused where
+# sidecar.elsewhere_problem() names a reason.
+_SIDECAR_COMMANDS = ("setup", "configure", "delete", "serve", "start")
+
+
 def _handle(args: argparse.Namespace) -> int:
     from . import sidecar
 
     command: Optional[str] = getattr(args, "switchyard_command", None)
     try:
+        if command in _SIDECAR_COMMANDS:
+            problem = sidecar.elsewhere_problem()
+            if problem:
+                print(f"{sy_settings.PRODUCT_NAME}: {problem}")
+                return 1
         if command == "setup":
             return _cmd_setup(args)
         if command == "list":
@@ -766,7 +784,8 @@ def _ensure_front_token() -> None:
         if isinstance(model, dict) and model.get("provider") == sy_settings.PROVIDER:
             from . import sidecar
 
-            sidecar.ensure_token()
+            if not sidecar.elsewhere_problem():
+                sidecar.ensure_token()
     except Exception as error:  # never block Hermes startup on this
         logger.warning("Switchyard could not create its front token: %s", error)
 

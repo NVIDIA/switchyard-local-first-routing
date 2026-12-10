@@ -157,7 +157,8 @@ def start() -> Dict[str, Any]:
     except sy_settings.SettingsError as error:
         return {"ok": False, "error": str(error)}
     ok = sidecar.ensure_running(cfg)
-    return {"ok": ok, "error": None if ok else sidecar.consent_problem(cfg) or f"see {sidecar.state_dir() / 'sidecar.log'}"}
+    problem = None if ok else sidecar.elsewhere_problem() or sidecar.consent_problem(cfg)
+    return {"ok": ok, "error": None if ok else problem or f"see {sidecar.state_dir() / 'sidecar.log'}"}
 
 
 @router.post("/dashboard")

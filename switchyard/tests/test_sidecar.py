@@ -197,3 +197,31 @@ def test_a_sidecar_too_busy_to_answer_is_not_taken_for_stopped(monkeypatch):
     killed.clear()
     monkeypatch.setattr(sidecar, "_kill_recorded", lambda pid=None: True)
     assert sidecar.stop(_settings(4110)) is False
+
+
+def test_a_host_running_the_profile_elsewhere_keeps_its_token_and_starts_no_sidecar(monkeypatch, capsys):
+    import argparse
+
+    import plugins.switchyard as plugin
+    from hermes_constants import get_hermes_home
+    from plugins.switchyard.dashboard import plugin_api
+
+    home = get_hermes_home()
+    env = home / ".env"
+    env.write_text("SWITCHYARD_API_KEY=the-running-sidecars\n", encoding="utf-8")
+    (home / "config.yaml").write_text("model:\n  provider: switchyard\n", encoding="utf-8")
+    monkeypatch.delenv("SWITCHYARD_API_KEY", raising=False)
+    markers = home / "profiles_run_elsewhere"
+    markers.mkdir()
+    (markers / "default.json").write_text(json.dumps({"plugin": "openshell"}), encoding="utf-8")
+    monkeypatch.setattr(sidecar, "spawn_detached", lambda *args, **kwargs: pytest.fail("started a sidecar"))
+
+    plugin._ensure_front_token()
+    assert sidecar.ensure_running(_settings(4110)) is False
+    for call in (sidecar.ensure_token, lambda: sidecar.configure({})):
+        with pytest.raises(sy_settings.SettingsError, match="'openshell' plugin"):
+            call()
+    assert env.read_text(encoding="utf-8") == "SWITCHYARD_API_KEY=the-running-sidecars\n"
+    assert "'openshell' plugin" in plugin_api.start()["error"]
+    assert plugin._handle(argparse.Namespace(switchyard_command="start")) == 1
+    assert "runs elsewhere" in capsys.readouterr().out

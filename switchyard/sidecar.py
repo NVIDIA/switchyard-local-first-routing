@@ -392,6 +392,9 @@ def configure(
     """
     from hermes_cli.config import save_env_value_secure, set_config_value
     from hermes_cli.plugins_cmd import dashboard_set_agent_plugin_enabled
+    problem = elsewhere_problem()
+    if problem:
+        raise sy_settings.SettingsError(problem)
     current = sy_settings.plugin_settings(_load_config())
     updates = dict(updates)
     preset_updates = dict(updates.pop("presets", None) or {})
@@ -672,6 +675,25 @@ def managed_local_endpoint() -> Optional[Tuple[str, str]]:
     return str(endpoint["base_url"]), str(endpoint.get("api_key") or "")
 
 
+def elsewhere_problem() -> Optional[str]:
+    """Why this process may not start, set up or key the sidecar, as the user should read it; None when it may.
+
+    A host whose Hermes runs this profile elsewhere (``hermes_cli.profiles_run_elsewhere``: in
+    OpenShell's sandbox, while it is on) reads none of the profile's ``.env``, though it can still
+    write it: a sidecar started there would have none of its keys, and a front token minted there
+    would overwrite the one the running sidecar checks.
+    """
+    try:
+        from hermes_cli.profiles_run_elsewhere import keys_note_for_this_home
+    except ImportError:  # a Hermes that runs every profile on this host
+        return None
+    note = keys_note_for_this_home()
+    if note is None:
+        return None
+    return (f"{note} Switchyard's sidecar needs them, so start, set up or check it once the profile runs "
+            "on this host again; a sidecar left running keeps serving it.")
+
+
 def get_token() -> str:
     from agent.secret_scope import (build_profile_secret_scope, current_secret_scope, current_secret_scope_home,
                                     get_secret, reset_secret_scope, set_secret_scope)
@@ -695,6 +717,9 @@ def ensure_token() -> str:
     token = get_token()
     if token:
         return token
+    problem = elsewhere_problem()
+    if problem:
+        raise sy_settings.SettingsError(problem)
     from hermes_cli.config import save_env_value_secure
 
     token = secrets.token_urlsafe(32)
@@ -1230,8 +1255,11 @@ def ensure_running(cfg: Optional[sy_settings.SwitchyardSettings] = None) -> bool
     """Start the sidecar detached unless one is already healthy; True once it answers.
 
     Without the user's agreement to a tier's subscription sign-in, the sidecar that starts refuses
-    every request with the reason, and this returns False once it does.
+    every request with the reason, and this returns False once it does. Where :func:`elsewhere_problem`
+    names a reason, this returns False without looking.
     """
+    if elsewhere_problem():
+        return False
     cfg = cfg or load_settings()
     if health(cfg):
         return True
