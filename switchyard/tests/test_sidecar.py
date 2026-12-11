@@ -197,3 +197,74 @@ def test_a_sidecar_too_busy_to_answer_is_not_taken_for_stopped(monkeypatch):
     killed.clear()
     monkeypatch.setattr(sidecar, "_kill_recorded", lambda pid=None: True)
     assert sidecar.stop(_settings(4110)) is False
+
+
+def test_a_host_running_the_profile_elsewhere_keeps_its_token_and_starts_no_sidecar(monkeypatch, capsys):
+    import argparse
+
+    import plugins.switchyard as plugin
+    from hermes_constants import get_hermes_home
+    from plugins.switchyard.dashboard import plugin_api
+
+    home = get_hermes_home()
+    env = home / ".env"
+    env.write_text("SWITCHYARD_API_KEY=the-running-sidecars\n", encoding="utf-8")
+    (home / "config.yaml").write_text("model:\n  provider: switchyard\n", encoding="utf-8")
+    monkeypatch.delenv("SWITCHYARD_API_KEY", raising=False)
+    markers = home / "profiles_run_elsewhere"
+    markers.mkdir()
+    (markers / "default.json").write_text(json.dumps({"plugin": "openshell"}), encoding="utf-8")
+    monkeypatch.setattr(sidecar, "spawn_detached", lambda *args, **kwargs: pytest.fail("started a sidecar"))
+
+    plugin._ensure_front_token()
+    assert sidecar.ensure_running(_settings(4110)) is False
+    for call in (sidecar.ensure_token, lambda: sidecar.configure({})):
+        with pytest.raises(sy_settings.SettingsError, match="'openshell' plugin"):
+            call()
+    assert env.read_text(encoding="utf-8") == "SWITCHYARD_API_KEY=the-running-sidecars\n"
+    assert "'openshell' plugin" in plugin_api.start()["error"]
+    assert plugin._handle(argparse.Namespace(switchyard_command="start")) == 1
+    assert "runs elsewhere" in capsys.readouterr().out
+
+
+def test_a_host_running_the_profile_elsewhere_still_withdraws_the_subscription_agreement(monkeypatch, capsys):
+    import argparse
+
+    import plugins.switchyard as plugin
+    from hermes_constants import get_hermes_home
+    from plugins.switchyard.dashboard import plugin_api
+
+    home = get_hermes_home()
+    env = home / ".env"
+    env.write_text("SWITCHYARD_API_KEY=the-running-sidecars\n", encoding="utf-8")
+    config = home / "config.yaml"
+    agreed = ("model:\n  provider: switchyard\n  base_url: http://127.0.0.1:4110/front/v1\n"
+              f"plugins:\n  entries:\n    {sy_settings.PLUGIN_ID}:\n      settings:\n"
+              "        cloud: {source: provider, provider: openai-codex, model: gpt-5.5}\n"
+              "        subscription_consent: [openai-codex]\n")
+    config.write_text(agreed, encoding="utf-8")
+    markers = home / "profiles_run_elsewhere"
+    markers.mkdir()
+    (markers / "default.json").write_text(json.dumps({"plugin": "openshell"}), encoding="utf-8")
+    monkeypatch.setattr(sy_settings, "_context", None)
+    stopped = []
+    monkeypatch.setattr(sidecar, "stop", lambda cfg=None: stopped.append(cfg) or True)
+
+    def consent() -> list:
+        return list(sy_settings.plugin_settings(sidecar._load_config())["subscription_consent"])
+
+    # A withdrawal that also changes a tier would write what this host must leave alone.
+    assert plugin._handle(argparse.Namespace(switchyard_command="setup", allow_subscription_use=False,
+                                             cloud_model="other")) == 1
+    assert consent() == ["openai-codex"] and not stopped
+
+    assert plugin._handle(argparse.Namespace(switchyard_command="setup", allow_subscription_use=False)) == 0
+    assert "Withdrew the agreement and stopped the sidecar" in capsys.readouterr().out
+    assert consent() == [] and len(stopped) == 1
+    assert sidecar._load_config()["model"]["base_url"].endswith(":4110/front/v1")
+
+    config.write_text(agreed, encoding="utf-8")
+    result = plugin_api._setup(plugin_api.SetupBody(allow_subscription_use=False))
+    assert result["running"] is False and "'openshell' plugin" in result["error"]
+    assert consent() == [] and len(stopped) == 2
+    assert env.read_text(encoding="utf-8") == "SWITCHYARD_API_KEY=the-running-sidecars\n"

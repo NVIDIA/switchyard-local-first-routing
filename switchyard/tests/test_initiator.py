@@ -95,6 +95,32 @@ def test_each_call_carries_hermes_request_id_for_the_event_record(agent):
     assert all(isinstance(i, str) and ":api:" in i for i in ids)
 
 
+def test_an_openshell_sandbox_marks_its_calls_like_the_provider_and_leaves_the_sidecar_to_its_host(agent, monkeypatch):
+    import plugins.switchyard as plugin
+    from plugins.switchyard import sidecar
+
+    sandbox = "http://host.openshell.internal:4110/front/v1"
+    agent.base_url, sent = sandbox, []
+
+    def create(**kwargs):
+        sent.append(kwargs.get("extra_headers") or {})
+        return _response(False)
+
+    agent.client.chat.completions.create.side_effect = create
+    agent.run_conversation("tidy the todo list")
+    assert {key: sent[0].get(key) for key in (initiator.HEADER, "x-switchyard-client", "x-switchyard-session-id")} == {
+        initiator.HEADER: "user", "x-switchyard-client": "hermes", "x-switchyard-session-id": agent.session_id}
+
+    started = []
+    monkeypatch.setattr(sidecar, "ensure_running", lambda *_: started.append(True) or True)
+    monkeypatch.setattr(plugin, "_health_checked_at", 0.0)
+    plugin._on_pre_api_request(provider="switchyard", base_url=sandbox)
+    plugin._on_pre_api_request(provider="custom", base_url=sandbox)
+    assert started == []
+    plugin._on_pre_api_request(provider="custom", base_url=FRONT)
+    assert started == [True]
+
+
 def test_a_retry_keeps_its_first_attempts_value_and_a_reused_id_with_new_messages_does_not():
     tracker = initiator.InitiatorTracker()
     tracker.turn_started("t1", [{"role": "user", "content": "fix the build"}])
