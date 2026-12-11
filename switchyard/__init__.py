@@ -703,8 +703,27 @@ def _turn_tokens(tokens: Optional[Mapping[str, Any]]) -> str:
 
 
 # The subcommands that start the sidecar or write its settings and token; refused where
-# sidecar.elsewhere_problem() names a reason.
+# sidecar.elsewhere_problem() names a reason, except a setup that only withdraws the subscription agreement.
 _SIDECAR_COMMANDS = ("setup", "configure", "delete", "serve", "start")
+
+
+def _withdraws_only(args: argparse.Namespace) -> bool:
+    return (getattr(args, "allow_subscription_use", None) is False and not _tier_flags_given(args)
+            and all(getattr(args, flag, None) is None for flag in _SETUP_FLAGS)
+            and not getattr(args, "algorithm", None) and not getattr(args, "preset", None))
+
+
+def _cmd_withdraw() -> int:
+    from . import sidecar
+
+    cfg = sidecar.withdraw_consent()
+    if sidecar.consent_problem(cfg):
+        print(f"Withdrew the agreement and stopped the sidecar. {sy_settings.PRODUCT_NAME} refuses every request, "
+              "with the reason, from when it next starts until you agree again or pick another model for the "
+              "subscription tier.")
+    else:
+        print("Withdrew the agreement. No tier uses a subscription sign-in.")
+    return 0
 
 
 def _handle(args: argparse.Namespace) -> int:
@@ -714,6 +733,8 @@ def _handle(args: argparse.Namespace) -> int:
     try:
         if command in _SIDECAR_COMMANDS:
             problem = sidecar.elsewhere_problem()
+            if problem and command == "setup" and _withdraws_only(args):
+                return _cmd_withdraw()
             if problem:
                 print(f"{sy_settings.PRODUCT_NAME}: {problem}")
                 return 1

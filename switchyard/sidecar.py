@@ -288,6 +288,19 @@ def _record_consent(cfg: sy_settings.SwitchyardSettings, updates: Dict[str, Any]
     return cfg
 
 
+def withdraw_consent() -> sy_settings.SwitchyardSettings:
+    """Save that the user withdrew every subscription agreement, and stop a sidecar that routes on one.
+
+    Unlike :func:`configure` it mints no token and leaves Hermes's model alone, so a host may run it
+    where :func:`elsewhere_problem` names a reason: a running sidecar keeps the agreement it started with.
+    """
+    sy_settings.save_setting((sy_settings.SUBSCRIPTION_CONSENT_KEY,), [])
+    cfg = load_settings()
+    if consent_problem(cfg):
+        stop(cfg)
+    return cfg
+
+
 def startup_problem(cfg: sy_settings.SwitchyardSettings) -> Optional[str]:
     """Why the sidecar cannot start with ``cfg`` here, as the user should read it; None when nothing is known."""
     consent = consent_problem(cfg)

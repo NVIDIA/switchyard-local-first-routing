@@ -382,6 +382,13 @@ def _setup(body: SetupBody, progress: Callable[[str], None] = lambda step: None)
     from agent.secret_scope import get_secret
     from hermes_cli.config import save_env_value_secure
 
+    elsewhere = sidecar.elsewhere_problem()
+    if elsewhere and body.allow_subscription_use is False:
+        # The rest of the request would write the settings and token this host must leave alone.
+        cfg = sidecar.withdraw_consent()
+        stopped = " and stopped the sidecar" if sidecar.consent_problem(cfg) else ""
+        return {"ok": True, "running": False, "config": _summary(cfg),
+                "error": f"Saved only the withdrawn agreement{stopped}. {elsewhere}"}
     try:
         current = sidecar.load_settings()
     except sy_settings.SettingsError:
