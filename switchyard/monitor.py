@@ -248,7 +248,7 @@ class Monitor:
                 call["error"] = error or out_of_credits or f"HTTP {status}"
             if out_of_credits:
                 self.credit_alerts[call["tier"]] = {"message": out_of_credits, "at": time.time()}
-            elif call["status"] == "ok":
+            elif call["status"] == "ok" and not replayed:
                 self.credit_alerts.pop(call["tier"], None)
                 self.tier_alerts.pop(call["tier"], None)
             elif failure.endpoint_failure(status):

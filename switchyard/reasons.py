@@ -248,7 +248,8 @@ def explain(
             (turn.get("out_of_credits") or {}).get("tiers") or ()):
         return _result(reason, served, "Cloud model is out of credits, so the local model answered",
                        "VGR sent this step to the cloud model, but its provider refused for lack of credit. The local "
-                       "model answered instead, and VGR did not check that answer.")
+                       "model answered instead, and VGR did not check that answer.",
+                       error=turn["out_of_credits"].get("message"))
     if served == "local" and decision.get("served") == "cloud" and turn.get("cloud_stalled_s"):
         return _result(reason, served, "Cloud model stopped responding, so the local model answered",
                        f"VGR sent this step to the cloud model, but it sent nothing for {turn['cloud_stalled_s']} s, "

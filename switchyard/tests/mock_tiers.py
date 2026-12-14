@@ -34,6 +34,8 @@ class MockTier(ThreadingHTTPServer):
         self.stall = 0.0
         # Seconds a chat stream stays open after its [DONE], as a proxy such as llama-swap may keep it.
         self.linger = 0.0
+        # True closes a chat stream without its [DONE], as a server that breaks off cleanly does.
+        self.cut_short = False
         # Set to an event to hold a chat stream after its first content event until the event is set.
         self.midstream: Optional[threading.Event] = None
         # An HTTP error status every request fails with; 200 answers normally.
@@ -161,6 +163,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._chunk(f"data: {json.dumps(event)}\n\n".encode())
             if self.server.midstream is not None and event is events[0]:
                 self.server.midstream.wait(10)
+        if self.server.cut_short:
+            self.wfile.write(b"0\r\n\r\n")
+            return
         self._chunk(b"data: [DONE]\n\n")
         if self.server.linger and self._caller_hung_up(self.server.linger):
             return

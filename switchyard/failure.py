@@ -72,10 +72,26 @@ def http_cause(status: int, data: bytes) -> str:
     return f"HTTP {status}: {detail}" if detail else f"HTTP {status}"
 
 
+def _server(url: str) -> str:
+    """``url``'s host and port, without any credential it carries."""
+    parts = urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    host = parts.hostname or "the server"
+    host = f"[{host}]" if ":" in host else host
+    return f"{host}:{port}" if port else host
+
+
+def unfinished_cause(url: str) -> str:
+    """Why a tier stream that closed without its final event is not a whole answer."""
+    return f"{_server(url)} ended the stream before the response finished"
+
+
 def connection_cause(error: Exception, url: str) -> str:
     """Why a tier call got no complete response, in a line, naming the server it went to."""
-    parts = urlsplit(url)
-    where = parts.netloc or url
+    where = _server(url)
     if isinstance(error, httpx.ConnectTimeout):
         return f"connecting to {where} timed out"
     if isinstance(error, httpx.ConnectError):

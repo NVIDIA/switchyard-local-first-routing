@@ -61,7 +61,8 @@ def _change(state: Mapping[str, Any], older: Optional[Mapping[str, Any]],
     # A pin, for every chat or by picking a single-tier model, is the user's choice, not a routing change.
     if state.get("pin") or _pinned(state, newer):
         return None
-    refused = (newer.get("out_of_credits") or {}).get("tier")
+    no_credit = newer.get("out_of_credits") or {}
+    refused = no_credit.get("tier")
     if tier in ROLES and refused in ROLES and refused != tier:
         return {
             "escalated": tier == "cloud",
@@ -71,7 +72,8 @@ def _change(state: Mapping[str, Any], older: Optional[Mapping[str, Any]],
             "algorithm": newer.get("algorithm"),
             "why": {"headline": f"{ROLES[refused].capitalize()} model is out of credits",
                     "summary": f"The {ROLES[tier]} model answered in its place. Add credits, or set another "
-                               f"{ROLES[refused]} model with `hermes switchyard setup`."},
+                               f"{ROLES[refused]} model with `hermes switchyard setup`.",
+                    "error": no_credit.get("message")},
         }
     # The cloud model failed a step VGR sent it, so the local model's unchecked answer stands: worth saying
     # even when the step before was local too.
@@ -248,9 +250,12 @@ class CliNotice:
         self._fetch_state = fetch_state
         self._show = show
         self._shown: OrderedDict[str, None] = OrderedDict()
-        # Per failing tier, the start of the failures last shown.
+        # Per failing tier, the start of the failures last shown, for the monitor run started at ``_run``.
         self._failing: Dict[str, Any] = {}
+        self._run: Any = None
         self._lock = threading.Lock()
+        # Held from fetching a health snapshot to applying it, so an older one never follows a newer one.
+        self._health_lock = threading.Lock()
 
     def watch(self, session_id: str, turn_id: str, started_at: float) -> None:
         """Check the request in the background, so the agent never waits on the sidecar."""
@@ -275,7 +280,8 @@ class CliNotice:
                 while len(self._shown) > _MAX_TRACKED:
                     self._shown.popitem(last=False)
             self._show(notice_text(change))
-        self.check_health(self._fetch_state())
+        with self._health_lock:
+            self.check_health(self._fetch_state())
 
     def check_health(self, state: Optional[Mapping[str, Any]]) -> None:
         """Show each tier that started failing since the last check, and each that answers again."""
@@ -284,6 +290,10 @@ class CliNotice:
         alerts = state.get("tier_alerts") or {}
         lines = []
         with self._lock:
+            if state.get("started_at") != self._run:
+                # A restarted sidecar's monitor starts with no alerts; that says nothing about the tiers.
+                self._run = state.get("started_at")
+                self._failing.clear()
             for tier in ROLES:
                 alert = alerts.get(tier)
                 if alert and self._failing.get(tier) != alert.get("since"):

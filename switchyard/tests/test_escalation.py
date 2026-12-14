@@ -94,6 +94,7 @@ def test_a_tier_without_credit_is_named_when_the_other_one_answers(monkeypatch):
         assert (change["escalated"], change["model"]) == (served == "cloud", model)
         assert change["why"]["headline"] == f"{role} model is out of credits"
         assert change["why"]["summary"].startswith(f"The {other} model answered in its place.")
+        assert change["why"]["error"] == "You exceeded your current quota"
         assert state["credit_alerts"] == {refused: {"message": "You exceeded your current quota",
                                                     "at": state["credit_alerts"][refused]["at"]}}
         assert state["turns"][0]["stages"][0]["status"] == "out_of_credits"
@@ -147,6 +148,11 @@ def test_only_failures_that_say_the_endpoint_is_failing_raise_its_alert():
     assert alerts["local"]["since"] <= alerts["local"]["at"]
     assert alerts["cloud"]["error"] == "HTTP 401"
 
+    # A replayed draft reached no model, so it says nothing about the endpoint.
+    replay = monitor.begin_call("local", {"messages": []})
+    monitor.end_call(replay, status=200, usage=None, text="ok", tool_call=False, p_yes=None, replayed=True)
+    assert set(monitor.snapshot()["tier_alerts"]) == {"local", "cloud"}
+
     _fail(monitor, "local", 200)
     assert set(monitor.snapshot()["tier_alerts"]) == {"cloud"}
 
@@ -172,6 +178,11 @@ def test_the_cli_says_once_when_a_tier_starts_failing_and_when_it_answers_again(
     notice.check_health({**monitor.snapshot(), "pin": "cloud"})
     assert shown[2:] == ["Switchyard's cloud model (aws/anthropic/opus) is failing. Its last 2 calls failed, the "
                          "latest with: HTTP 500. Every request is pinned to it, so chats fail until it answers."]
+
+    # A restarted sidecar starts with no alerts, which is not the cloud model answering again.
+    restarted = _monitor().snapshot()
+    notice.check_health({**restarted, "started_at": restarted["started_at"] + 1})
+    assert len(shown) == 3
 
 
 def test_the_cli_notice_waits_for_the_request_and_shows_each_change_once(monkeypatch):

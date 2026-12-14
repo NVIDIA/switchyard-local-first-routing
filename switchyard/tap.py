@@ -806,6 +806,9 @@ class _Handler(BaseHTTPRequestHandler):
                         if captured is not None:
                             captured.append(chunk)
                         if accumulator.ended:
+                            if call is not None and (accumulator.response or {}).get("status") == "failed":
+                                status, failed = _completed(accumulator.response)
+                                call_error = failure.provider_detail(failed) or "the response failed"
                             # Recorded before the caller sees the end, which can finish the turn at once.
                             close_call(status)
                             if captured is not None and status == 200:
@@ -817,6 +820,8 @@ class _Handler(BaseHTTPRequestHandler):
                         # An upstream or proxy (llama-swap) can hold a finished stream open; nothing follows its end.
                         if delivered:
                             break
+                    if call is not None and status < 400 and not delivered:
+                        call_error, status = failure.unfinished_cause(upstream), 502
                     self.wfile.write(b"0\r\n\r\n")
                 else:
                     if data is None:

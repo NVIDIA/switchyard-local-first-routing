@@ -603,6 +603,19 @@ def test_a_failing_cloud_model_is_flagged_when_the_local_model_covers_for_it(vgr
     assert {s["error"] for s in state["turns"][0]["stages"] if s["tier"] == "cloud"} == {error}
 
 
+def test_a_tier_stream_that_ends_without_its_final_event_is_a_failed_call(vgr):
+    cfg, client, _, cloud = vgr
+    cloud.cut_short = True
+    with client.stream("POST", "/chat/completions", json={
+        "model": CLOUD_ONLY, "messages": [{"role": "user", "content": "What is 2+2?"}], "stream": True,
+    }) as response:
+        "".join(response.iter_text())
+    state = sidecar.fetch_state(cfg)
+    error = f"127.0.0.1:{cloud.server_address[1]} ended the stream before the response finished"
+    assert state["tier_alerts"]["cloud"]["error"] == error
+    assert {s["status"] for s in state["turns"][0]["stages"] if s["tier"] == "cloud"} == {"http_502"}
+
+
 def test_a_turn_both_tiers_refuse_for_lack_of_credit_names_both(vgr):
     _, client, local, cloud = vgr
     for tier in (local, cloud):

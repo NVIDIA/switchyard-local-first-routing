@@ -70,6 +70,9 @@ def test_a_failed_tier_call_is_worded_by_its_status_or_connection():
     assert failure.connection_cause(httpx.ConnectTimeout("slow"), url) == "connecting to 127.0.0.1:8080 timed out"
     assert failure.connection_cause(httpx.RemoteProtocolError("eof"), url) == (
         "127.0.0.1:8080 closed the connection before the response finished")
+    keyed = "https://user:secret@llm.example.com/v1/chat/completions"
+    assert failure.connection_cause(httpx.ConnectError("refused"), keyed) == "could not connect to llm.example.com"
+    assert failure.unfinished_cause(url) == "127.0.0.1:8080 ended the stream before the response finished"
     assert [failure.endpoint_failure(s) for s in (400, 401, 404, 413, 429, 499, 500)] == [
         False, True, True, False, True, False, True]
 
