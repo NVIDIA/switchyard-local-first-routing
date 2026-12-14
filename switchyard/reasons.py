@@ -137,7 +137,8 @@ def _seconds(route: Mapping[str, Any], key: str, default: int) -> int:
 
 
 def _result(reason: Optional[str], served: Optional[str], headline: str, summary: str,
-            found: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+            found: Optional[List[Dict[str, Any]]] = None, error: Optional[str] = None) -> Dict[str, Any]:
+    """``error`` is why the failing tier failed, when a tier's failure decided where the turn went."""
     return {
         "reason": reason,
         "served": served,
@@ -145,7 +146,20 @@ def _result(reason: Optional[str], served: Optional[str], headline: str, summary
         "summary": summary,
         "checks": found or [],
         "source": "router" if reason else "inferred",
+        "error": error,
     }
+
+
+def _tier_error(turn: Mapping[str, Any], tier: str, alerts: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Why the turn's latest failed call to ``tier`` failed, else why the tier's latest calls did."""
+    for call in reversed(turn["stages"]):
+        if call["tier"] == tier and call.get("error"):
+            return call["error"]
+    return ((alerts or {}).get(tier) or {}).get("error")
+
+
+def _with_error(summary: str, error: Optional[str], lead: str) -> str:
+    return f"{summary} {lead}: {error.rstrip('.')}." if error else summary
 
 
 def _decided(turn: Mapping[str, Any], branch: Optional[str], served: Optional[str], route: Mapping[str, Any]) -> Dict[str, Any]:
@@ -209,11 +223,13 @@ def explain(
     turn: Mapping[str, Any],
     route: Optional[Mapping[str, Any]] = None,
     previous: Optional[Mapping[str, Any]] = None,
+    alerts: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Why a finished VGR turn was served where it was; None for other algorithms or failed turns.
 
     ``route`` is the preset's VGR route settings; ``previous`` is the session's prior turn,
-    whose trajectory vote counts toward a two-in-a-row escalation.
+    whose trajectory vote counts toward a two-in-a-row escalation. ``alerts`` is the monitor's
+    ``tier_alerts``, which name a failing tier's cause when none of the turn's own calls went to it.
     """
     if turn.get("algorithm") != "vgr":
         return None
@@ -237,18 +253,26 @@ def explain(
         return _result(reason, served, "Cloud model stopped responding, so the local model answered",
                        f"VGR sent this step to the cloud model, but it sent nothing for {turn['cloud_stalled_s']} s, "
                        "so VGR stopped waiting for it. The local model answered instead, and VGR did not check "
-                       "that answer.")
+                       "that answer.", error=_tier_error(turn, "cloud", alerts))
     if served == "local" and decision.get("served") == "cloud":
-        return _result(reason, served, "Cloud model failed, so the local model answered",
+        error = _tier_error(turn, "cloud", alerts)
+        return _result(reason, served, "Cloud model failed, so the local model answered", _with_error(
                        "VGR sent this step to the cloud model, but the cloud model returned an error or could not "
-                       "be reached. The local model answered instead, and VGR did not check that answer.")
+                       "be reached. The local model answered instead, and VGR did not check that answer.", error,
+                       "The cloud call failed with"), error=error)
     serve = _last(turn["stages"], stages.CLOUD_SERVE, "cloud")
     if served == "cloud" and serve is not None and str(serve.get("status")).startswith("http_"):
         refused = serve["status"].startswith("http_4")
         return _result(reason, served, "Cloud model refused the request" if refused else "Cloud model returned an error",
                        f"VGR sent this step to the cloud model, which returned an error (HTTP {serve['status'][5:]}), "
                        "so nothing answered. `hermes switchyard setup` checks the cloud tier's model, address "
-                       "and key.", checks(turn, branch))
+                       "and key.", checks(turn, branch), error=serve.get("error"))
+    draft = _last(turn["stages"], stages.LOCAL_DRAFT, "local")
+    if served == "cloud" and reason in ("decided", None) and draft is not None and draft.get("error"):
+        return _result(reason, served, "Local model failed", _with_error(
+                       "The local model's attempt at this step failed, so there was no answer to check and the "
+                       "cloud model answered instead.", draft.get("error"), "The local call failed with"),
+                       error=draft.get("error"))
     if reason == "decided":
         return _decided(turn, branch, served, route)
     if reason == "local_timed_out":
@@ -268,15 +292,19 @@ def explain(
                        "The request contains an image or another attachment, and the local model isn't set up "
                        "to read it, so it went straight to the cloud.")
     if reason == "local_unavailable":
-        return _result(reason, served, "Local model unavailable",
-                       "The local model server returned an error or could not be reached.")
+        error = _tier_error(turn, "local", alerts)
+        return _result(reason, served, "Local model unavailable", _with_error(
+                       "The local model server returned an error or could not be reached, so the cloud model "
+                       "answered instead.", error, "The local call failed with"), error=error)
     if reason == "malformed_tool_call":
         return _result(reason, served, "Broken tool call from the local model",
                        "The local model's tool call was cut off or had invalid arguments, so VGR sent this step "
                        "to the cloud instead of running it.")
     if reason == "breaker_open":
-        return _result(reason, served, "Local model paused after repeated failures",
-                       "Several recent local calls failed or timed out, so VGR is skipping the local model for a while.")
+        error = _tier_error(turn, "local", alerts)
+        return _result(reason, served, "Local model paused after repeated failures", _with_error(
+                       "Several recent local calls failed or timed out, so VGR is skipping the local model for a "
+                       "while.", error, "The latest local failure was"), error=error)
     if reason == "turn_verification_escalated":
         prior = _trajectory_p(previous) if previous else None
         votes = f"{_pct(p)} this step" if p is not None else "a warning this step"

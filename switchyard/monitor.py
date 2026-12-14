@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
-from . import reasons, stages
+from . import failure, reasons, stages
 
 CLIENT_CLOSED = 499  # the caller hung up before the response finished
 _MAX_EVENTS_BYTES = 5 * 1024 * 1024
@@ -128,6 +128,9 @@ class Monitor:
         self.default_preset = default_preset
         # Per tier, set while its latest answer was that its account has no credit left.
         self.credit_alerts: Dict[str, Dict[str, Any]] = {}
+        # Per tier, set while its latest calls failed in a way that says its endpoint is failing:
+        # ``{"failures", "since", "at", "error", "stage"}``; its next answer clears it.
+        self.tier_alerts: Dict[str, Dict[str, Any]] = {}
         self.started_at = time.time()
         self.run_id = _time_ordered_uid()
         self._events_path = events_path
@@ -207,6 +210,8 @@ class Monitor:
             "p_yes": None,
             "tool_call": False,
             "status": "running",
+            # Why the call failed, in a line, when it did.
+            "error": None,
         }
         with self._lock:
             if turn is not None and turn["id"] in self._active:
@@ -224,7 +229,10 @@ class Monitor:
         p_yes: Optional[float],
         out_of_credits: Optional[str] = None,
         replayed: bool = False,
+        error: Optional[str] = None,
     ) -> None:
+        """``error`` is why a failed call failed; a failure that says the tier's endpoint is failing
+        raises the tier's alert, which its next answer clears."""
         prompt, completion, estimated = (0, 0, False) if replayed else _usage_counts(usage, text)
         with self._lock:
             if estimated:
@@ -236,10 +244,15 @@ class Monitor:
                 call["replayed"] = True
             call["ms"] = int((time.time() - call["started"]) * 1000)
             call["status"] = "ok" if 200 <= status < 300 else "out_of_credits" if out_of_credits else f"http_{status}"
+            if call["status"] != "ok" and status != CLIENT_CLOSED:
+                call["error"] = error or out_of_credits or f"HTTP {status}"
             if out_of_credits:
                 self.credit_alerts[call["tier"]] = {"message": out_of_credits, "at": time.time()}
             elif call["status"] == "ok":
                 self.credit_alerts.pop(call["tier"], None)
+                self.tier_alerts.pop(call["tier"], None)
+            elif failure.endpoint_failure(status):
+                self._raise_tier_alert(call)
             call["prompt_tokens"] = prompt
             call["completion_tokens"] = completion
             call["estimated"] = estimated
@@ -259,6 +272,18 @@ class Monitor:
                 if call["stage"] == stages.TYPING:
                     turn["task_type"] = call["verdict"]
             self._timeline.append(_segment(call, turn))
+
+    def _raise_tier_alert(self, call: Mapping[str, Any]) -> None:
+        now = time.time()
+        alert = self.tier_alerts.get(call["tier"])
+        if alert is None:
+            alert = self.tier_alerts[call["tier"]] = {"failures": 0, "since": now}
+        alert.update(failures=alert["failures"] + 1, at=now, error=call["error"], stage=call["label"])
+
+    def tier_unreachable(self, tier: str, body: Mapping[str, Any], turn_id: Optional[int], error: str) -> None:
+        """Record a call to ``tier`` that never left the tap because the tier's server is not running."""
+        call = self.begin_call(tier, body, turn_id)
+        self.end_call(call, status=503, usage=None, text="", tool_call=False, p_yes=None, error=error)
 
     def stream_progress(self, call: Dict[str, Any], usage: Optional[Mapping[str, Any]], streamed: int) -> None:
         """Count a call still streaming: its prompt once the stream reports it, and the output sent so far.
@@ -341,7 +366,7 @@ class Monitor:
              if t["id"] < turn["id"] and t["session_id"] == turn["session_id"] and t["session_id"]),
             None,
         )
-        return reasons.explain(turn, route, previous)
+        return reasons.explain(turn, route, previous, self.tier_alerts)
 
     def end_turn(self, turn_id: int, *, status: int, served_model: Optional[str]) -> None:
         if self._read_decisions is not None:
@@ -399,6 +424,7 @@ class Monitor:
                 "local_model": self.local_model,
                 "cloud_model": self.cloud_model,
                 "credit_alerts": self.credit_alerts,
+                "tier_alerts": self.tier_alerts,
                 "current": _current_view(current) if current else None,
                 "turns": list(self._finished)[-50:][::-1],
                 "totals": self._totals,

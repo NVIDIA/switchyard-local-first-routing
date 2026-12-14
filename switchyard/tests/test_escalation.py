@@ -103,6 +103,77 @@ def test_a_tier_without_credit_is_named_when_the_other_one_answers(monkeypatch):
         assert monitor.snapshot()["credit_alerts"] == {}
 
 
+def test_a_cloud_failure_the_local_model_covers_is_shown_even_after_a_local_step(monkeypatch):
+    monkeypatch.setattr(escalation, "_CLOCK_SLACK_S", 0)
+    monitor = _monitor()
+    _request(monitor, "s1", "local", "decided")
+    started_at = time.time()
+    turn = monitor.begin_turn({"messages": [{"role": "user", "content": "fix the build"}]}, "s1", "vgr")
+    _fail(monitor, "cloud", 500, "HTTP 500: overloaded", turn)
+    _fail(monitor, "local", 200, None, turn)
+    monitor.record_decision({"session_id": "s1", "reason": "decided", "branch": "answer", "served": "cloud",
+                             "at": time.time()})
+    monitor.end_turn(turn, status=200, served_model="qwen")
+    found = escalation.since(monitor.snapshot(), "s1", started_at)
+
+    change, = found["changes"]
+    assert (change["kind"], change["escalated"], change["model"]) == ("fallback", False, "qwen")
+    assert change["why"]["headline"] == "Cloud model failed, so the local model answered"
+    assert change["why"]["error"] == "HTTP 500: overloaded"
+    assert escalation.notice_text(change) == (
+        "Switchyard fell back to qwen: Cloud model failed, so the local model answered (HTTP 500: overloaded)")
+    marked = escalation.mark_reply("done", found)
+    assert marked.startswith('::switchyard-route{change="fallback" tier="local" model="qwen"')
+    assert marked.endswith('error="HTTP 500: overloaded"}\n\ndone')
+    assert escalation.unmark(marked) == "done"
+
+
+def _fail(monitor: Monitor, tier: str, status: int, error: Optional[str] = None, turn: Optional[int] = None) -> None:
+    call = monitor.begin_call(tier, {"messages": []}, turn)
+    monitor.end_call(call, status=status, usage=None, text="", tool_call=False, p_yes=None, error=error)
+
+
+def test_only_failures_that_say_the_endpoint_is_failing_raise_its_alert():
+    monitor = _monitor()
+    _fail(monitor, "local", 400, "HTTP 400: context too long")
+    _fail(monitor, "local", 499)
+    assert monitor.snapshot()["tier_alerts"] == {}
+
+    _fail(monitor, "local", 502, "could not connect to 127.0.0.1:8080")
+    _fail(monitor, "local", 503, "HTTP 503: Loading model")
+    _fail(monitor, "cloud", 401)
+    alerts = monitor.snapshot()["tier_alerts"]
+    assert (alerts["local"]["failures"], alerts["local"]["error"]) == (2, "HTTP 503: Loading model")
+    assert alerts["local"]["since"] <= alerts["local"]["at"]
+    assert alerts["cloud"]["error"] == "HTTP 401"
+
+    _fail(monitor, "local", 200)
+    assert set(monitor.snapshot()["tier_alerts"]) == {"cloud"}
+
+
+def test_the_cli_says_once_when_a_tier_starts_failing_and_when_it_answers_again():
+    monitor = _monitor()
+    shown = []
+    notice = escalation.CliNotice(lambda: None, shown.append)
+    _fail(monitor, "local", 502, "could not connect to 127.0.0.1:8080")
+    notice.check_health(monitor.snapshot())
+    _fail(monitor, "local", 502, "could not connect to 127.0.0.1:8080")
+    notice.check_health(monitor.snapshot())
+    assert shown == ["Switchyard's local model (qwen) is failing. Its last call failed, the latest with: could not "
+                     "connect to 127.0.0.1:8080. Its steps go to the cloud model instead."]
+
+    _fail(monitor, "local", 200)
+    notice.check_health(monitor.snapshot())
+    notice.check_health(monitor.snapshot())
+    assert shown[1:] == ["Switchyard's local model (qwen) is answering again."]
+
+    _fail(monitor, "cloud", 500, "HTTP 500")
+    _fail(monitor, "cloud", 500, "HTTP 500")
+    notice.check_health({**monitor.snapshot(), "pin": "cloud"})
+    assert shown[2:] == ["Switchyard's cloud model (aws/anthropic/opus) is failing. Its last 2 calls failed, the "
+                         "latest with: HTTP 500. Every request is pinned to it, so chats fail until it answers."]
+
+
 def test_the_cli_notice_waits_for_the_request_and_shows_each_change_once(monkeypatch):
     monkeypatch.setattr(escalation, "_SETTLE_S", 0)
     monkeypatch.setattr(escalation, "_CLOCK_SLACK_S", 0)

@@ -8,7 +8,8 @@ one chat's requests can be picked out of its state. A change is a request served
 than the chat's request before it, with the routing preset choosing both. Hermes Desktop shows each
 change in the chat: the plugin opens the turn's reply with a ``::switchyard-route`` directive per
 change, which the desktop half renders in place, and strips them from every request the model is
-sent. In the classic CLI, :class:`CliNotice` prints a line.
+sent. In the classic CLI, :class:`CliNotice` prints a line, and another when a tier starts failing
+or answers again.
 """
 
 from __future__ import annotations
@@ -27,6 +28,9 @@ logger = logging.getLogger(__name__)
 DIRECTIVE = "switchyard-route"
 # VGR keeps the rest of a user message on the cloud once one step escalates; those steps say only that.
 LATCHED = "turn_verification_latched"
+# A step VGR sent to the cloud that the local model answered, unchecked, because the cloud call failed.
+FALLBACK = "fallback"
+FALLBACK_OUTCOME = "local_after_cloud_failure"
 _MAX_TRACKED = 512
 _MAX_CHANGES = 5
 # The tap records a request just after its last byte reaches Hermes, so a hook can run first.
@@ -46,6 +50,10 @@ def _pinned(state: Mapping[str, Any], turn: Mapping[str, Any]) -> bool:
     return bool(((state.get("presets") or {}).get(turn.get("preset")) or {}).get("pinned"))
 
 
+def _kind(tier: str, fallback: bool = False) -> str:
+    return FALLBACK if fallback else "escalated" if tier == "cloud" else "deescalated"
+
+
 def _change(state: Mapping[str, Any], older: Optional[Mapping[str, Any]],
             newer: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     tier, before = newer.get("served_tier"), (older or {}).get("served_tier")
@@ -57,6 +65,7 @@ def _change(state: Mapping[str, Any], older: Optional[Mapping[str, Any]],
     if tier in ROLES and refused in ROLES and refused != tier:
         return {
             "escalated": tier == "cloud",
+            "kind": _kind(tier, fallback=tier == "local"),
             "tier": tier,
             "model": state.get(f"{tier}_model"),
             "algorithm": newer.get("algorithm"),
@@ -64,17 +73,21 @@ def _change(state: Mapping[str, Any], older: Optional[Mapping[str, Any]],
                     "summary": f"The {ROLES[tier]} model answered in its place. Add credits, or set another "
                                f"{ROLES[refused]} model with `hermes switchyard setup`."},
         }
+    # The cloud model failed a step VGR sent it, so the local model's unchecked answer stands: worth saying
+    # even when the step before was local too.
+    fallback = tier == "local" and newer.get("outcome") == FALLBACK_OUTCOME
     if tier == "cloud":
         if before == "cloud" and (why or {}).get("reason") == LATCHED:
             return None
-    elif tier != "local" or before != "cloud" or _pinned(state, older or {}):
+    elif not fallback and (tier != "local" or before != "cloud" or _pinned(state, older or {})):
         return None
     return {
         "escalated": tier == "cloud",
+        "kind": _kind(tier, fallback),
         "tier": tier,
         "model": state.get(f"{tier}_model"),
         "algorithm": newer.get("algorithm"),
-        "why": {"headline": why.get("headline"), "summary": why.get("summary")} if why else None,
+        "why": {key: why.get(key) for key in ("headline", "summary", "error")} if why else None,
     }
 
 
@@ -94,7 +107,7 @@ def since(state: Optional[Mapping[str, Any]], session_id: str, started_at: float
     changes: List[Dict[str, Any]] = []
     for step, (older, newer) in enumerate(zip([before, *window[:-1]], window), 1):
         change = _change(state, older, newer)
-        if change is not None and not (changes and changes[-1]["escalated"] == change["escalated"]):
+        if change is not None and not (changes and changes[-1]["kind"] == change["kind"]):
             changes.append({**change, "step": step})
     return {"requests": count, "changes": changes}
 
@@ -119,11 +132,15 @@ def _attr(value: Any, limit: int) -> str:
     return " ".join(str(value).translate(_UNSAFE_ATTR).split())[:limit]
 
 
+def _change_kind(change: Mapping[str, Any]) -> str:
+    return change.get("kind") or _kind("cloud" if change["escalated"] else "local")
+
+
 def directive(change: Mapping[str, Any], steps: int) -> str:
     """``change`` as the transcript directive the desktop half renders; values are cut to fit its parser."""
     why = change.get("why") or {}
     attrs = {
-        "change": "escalated" if change["escalated"] else "deescalated",
+        "change": _change_kind(change),
         "tier": change["tier"],
         "model": _attr(change.get("model") or "", 120),
         "algorithm": _attr(change.get("algorithm") or "", 32),
@@ -131,6 +148,7 @@ def directive(change: Mapping[str, Any], steps: int) -> str:
         "steps": str(steps) if steps > 1 else "",
         "reason": _attr(why.get("headline") or "", 160),
         "summary": _attr(why.get("summary") or "", 400),
+        "error": _attr(why.get("error") or "", 200),
     }
     body = " ".join(f'{key}="{value}"' for key, value in attrs.items() if value)
     return f"::{DIRECTIVE}{{{body}}}"
@@ -185,22 +203,53 @@ def unmark_request(request: Any) -> Optional[Dict[str, Any]]:
 
 
 def notice_text(change: Mapping[str, Any]) -> str:
-    if change.get("escalated"):
+    if _change_kind(change) == FALLBACK:
+        line = f"Switchyard fell back to {change.get('model') or 'the local model'}"
+    elif change.get("escalated"):
         verb = "escalated" if change.get("algorithm") == "vgr" else "routed"
         line = f"Switchyard {verb} this turn to {change.get('model') or 'the cloud model'}"
     else:
         line = f"Switchyard returned this turn to {change.get('model') or 'the local model'}"
     why = change.get("why") or {}
-    return f"{line}: {why['headline']}" if why.get("headline") else f"{line}."
+    line = f"{line}: {why['headline']}" if why.get("headline") else f"{line}."
+    return f"{line} ({why['error']})" if why.get("error") else line
+
+
+def _consequence(tier: str, state: Mapping[str, Any]) -> str:
+    if state.get("pin") == tier:
+        return " Every request is pinned to it, so chats fail until it answers."
+    if state.get("pin"):
+        return ""
+    if tier == "local":
+        return " Its steps go to the cloud model instead."
+    return " Steps VGR sends to the cloud model fall back to the local model, unchecked."
+
+
+def alert_text(tier: str, alert: Mapping[str, Any], state: Mapping[str, Any]) -> str:
+    """One tier's entry in the monitor's ``tier_alerts`` as a line for the user."""
+    failures = alert.get("failures") or 1
+    calls = "Its last call" if failures == 1 else f"Its last {failures} calls"
+    model = state.get(f"{tier}_model")
+    name = f"{tier} model ({model})" if model else f"{tier} model"
+    return (f"Switchyard's {name} is failing. {calls} failed, the latest with: {alert.get('error') or 'an error'}."
+            f"{_consequence(tier, state)}")
+
+
+def recovered_text(tier: str, state: Mapping[str, Any]) -> str:
+    model = state.get(f"{tier}_model")
+    return f"Switchyard's {tier} model{f' ({model})' if model else ''} is answering again."
 
 
 class CliNotice:
-    """Shows one line when a turn goes to the cloud model, and one when a turn comes back to the local one."""
+    """Shows one line when a turn goes to the cloud model, and one when a turn comes back to the local one;
+    one when a tier starts failing, and one when it answers again."""
 
     def __init__(self, fetch_state: Callable[[], Optional[Mapping[str, Any]]], show: Callable[[str], None]) -> None:
         self._fetch_state = fetch_state
         self._show = show
         self._shown: OrderedDict[str, None] = OrderedDict()
+        # Per failing tier, the start of the failures last shown.
+        self._failing: Dict[str, Any] = {}
         self._lock = threading.Lock()
 
     def watch(self, session_id: str, turn_id: str, started_at: float) -> None:
@@ -218,7 +267,7 @@ class CliNotice:
     def check(self, session_id: str, turn_id: str, started_at: float) -> None:
         found = wait_since(self._fetch_state, session_id, started_at)
         for change in (found or {}).get("changes") or []:
-            key = f"{session_id}:{turn_id}:{'escalated' if change['escalated'] else 'deescalated'}"
+            key = f"{session_id}:{turn_id}:{_change_kind(change)}"
             with self._lock:
                 if key in self._shown:
                     continue
@@ -226,3 +275,21 @@ class CliNotice:
                 while len(self._shown) > _MAX_TRACKED:
                     self._shown.popitem(last=False)
             self._show(notice_text(change))
+        self.check_health(self._fetch_state())
+
+    def check_health(self, state: Optional[Mapping[str, Any]]) -> None:
+        """Show each tier that started failing since the last check, and each that answers again."""
+        if state is None:
+            return
+        alerts = state.get("tier_alerts") or {}
+        lines = []
+        with self._lock:
+            for tier in ROLES:
+                alert = alerts.get(tier)
+                if alert and self._failing.get(tier) != alert.get("since"):
+                    self._failing[tier] = alert.get("since")
+                    lines.append(alert_text(tier, alert, state))
+                elif not alert and self._failing.pop(tier, None) is not None:
+                    lines.append(recovered_text(tier, state))
+        for line in lines:
+            self._show(line)

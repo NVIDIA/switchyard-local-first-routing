@@ -299,6 +299,33 @@ function CreditAlerts({ state }) {
     })
 }
 
+// A tier whose latest calls failed in a way that says its endpoint is failing; its next answer clears it.
+function TierAlerts({ state }) {
+  const monitor = state.state || {}
+  const alerts = monitor.tier_alerts || {}
+  return ['local', 'cloud']
+    .filter(tier => alerts[tier])
+    .map(tier => {
+      const alert = alerts[tier]
+      const name = TIERS[tier][0]
+      const calls = alert.failures > 1 ? `Its last ${alert.failures} calls failed` : 'Its last call failed'
+      const consequence = monitor.pin
+        ? monitor.pin === tier
+          ? ' Every request is pinned to it, so chats fail until it answers.'
+          : ''
+        : tier === 'local'
+          ? ' Its steps go to the cloud model instead.'
+          : ' Steps VGR sends to the cloud model fall back to the local model, unchecked.'
+      return h(
+        'p',
+        { className: 'rounded-md border border-destructive/60 px-3 py-2 text-xs text-destructive', key: tier },
+        `${name} failing: ${state.config[tier].model}. ${calls}` +
+          (monitor.now && alert.at ? ` (latest ${ago(alert.at, monitor.now)})` : '') +
+          `: ${alert.error || 'an error'}.${consequence}`
+      )
+    })
+}
+
 // managed: a model built into Hermes (its llama.cpp runtime); hermes: another model Hermes has
 // configured (a provider tier); url: a fixed endpoint.
 const SOURCES = {
@@ -1281,13 +1308,17 @@ function StageChips({ stages }) {
         {
           className: cn(
             'rounded-md border px-1.5 py-0.5 text-[0.7rem]',
-            s.status === 'running' && 'animate-pulse'
+            s.status === 'running' && 'animate-pulse',
+            s.error && 'border-destructive/60'
           ),
           style: tierText(s.tier),
           key: i,
-          title: `${s.label} on ${s.model} (${s.prompt_tokens} in / ${s.completion_tokens} out)`
+          title:
+            `${s.label} on ${s.model} (${s.prompt_tokens} in / ${s.completion_tokens} out)` +
+            (s.error ? `\nFailed: ${s.error}` : '')
         },
         s.label,
+        s.error ? h('span', { className: 'ml-1 text-destructive' }, 'failed') : null,
         s.ms != null ? h('span', { className: 'ml-1 text-muted-foreground' }, ms(s.ms)) : null
       )
     )
@@ -1464,6 +1495,7 @@ function Why({ why }) {
       why.headline
     ),
     h('p', { className: 'text-muted-foreground' }, why.summary),
+    why.error ? h('p', { className: 'font-mono text-destructive' }, why.error) : null,
     why.checks.length
       ? h(
           'ul',
@@ -1650,7 +1682,8 @@ function PageHeader({ onChanged, state }) {
     h(StatusLine, { state }),
     ready ? h(PinToggle, { config: state.config, onChanged }) : null,
     ready ? h(Warnings, { warnings: state.config.warnings }) : null,
-    ready ? h(CreditAlerts, { state }) : null
+    ready ? h(CreditAlerts, { state }) : null,
+    ready ? h(TierAlerts, { state }) : null
   )
 }
 
@@ -1765,26 +1798,38 @@ const STEP = /^\d{1,4}$/
 function RouteMarker({ attrs }) {
   const change = attrs.change
 
-  if (change !== 'escalated' && change !== 'deescalated') {
+  if (change !== 'escalated' && change !== 'deescalated' && change !== 'fallback') {
     return null
   }
 
   const tier = change === 'escalated' ? 'cloud' : 'local'
-  const verb = change === 'deescalated' ? 'Back to' : attrs.algorithm === 'vgr' ? 'Escalated to' : 'Routed to'
+  const verb =
+    change === 'fallback'
+      ? 'Fell back to'
+      : change === 'deescalated'
+        ? 'Back to'
+        : attrs.algorithm === 'vgr'
+          ? 'Escalated to'
+          : 'Routed to'
   const model = (attrs.model || '').split('/').pop().slice(0, 80) || `the ${tier} model`
   const where = STEP.test(attrs.step || '') && STEP.test(attrs.steps || '') ? `at step ${attrs.step} of ${attrs.steps}` : ''
   const reason = (attrs.reason || '').slice(0, 160)
+  const error = (attrs.error || '').slice(0, 200)
+  const title = [attrs.summary ? attrs.summary.slice(0, 400) : '', error ? `Failed: ${error}` : '']
+    .filter(Boolean)
+    .join('\n')
 
   return h(
     'div',
     {
       className: 'not-prose my-1 flex min-w-0 items-center gap-2 border-y border-border/60 px-1 py-1 text-xs',
-      title: attrs.summary ? attrs.summary.slice(0, 400) : undefined
+      title: title || undefined
     },
     h('span', { className: 'size-1.5 shrink-0 rounded-full', style: tierBg(tier) }),
     h('span', { className: 'shrink-0 font-semibold', style: tierText(tier) }, `${verb} ${model}`),
     where ? h('span', { className: 'shrink-0 text-muted-foreground' }, where) : null,
     reason ? h('span', { className: 'min-w-0 truncate text-muted-foreground' }, reason) : null,
+    error ? h('span', { className: 'min-w-0 truncate text-destructive' }, error) : null,
     h(
       Button,
       { className: 'ml-auto shrink-0', onClick: openMonitor, size: 'xs', type: 'button', variant: 'text' },

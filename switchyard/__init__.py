@@ -607,6 +607,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
           f"{totals['local']['prompt']} in / {totals['local']['completion']} out tokens")
     print(f"  cloud  {state['cloud_model']}: {totals['cloud']['calls']} calls, "
           f"{totals['cloud']['prompt']} in / {totals['cloud']['completion']} out tokens")
+    for tier, alert in (state.get("tier_alerts") or {}).items():
+        print(f"  ! {escalation.alert_text(tier, alert, state)}")
     pins = {sy_settings.pin_preset(tier).name: tier for tier in sy_settings.PIN_TARGETS}
     for name, preset in totals["by_preset"].items():
         algorithm = (state["presets"].get(name) or {}).get("algorithm", "?")
@@ -648,9 +650,15 @@ def _cmd_watch() -> int:
             print()
             open_width = 0
 
+    def show(text: str) -> None:
+        end_line()
+        print(text)
+
+    health = escalation.CliNotice(lambda: None, show)
     try:
         while True:
             state = sidecar.fetch_state(cfg)
+            health.check_health(state)
             current = (state or {}).get("current")
             if state is None:
                 if shown != "down":
@@ -691,6 +699,9 @@ def _print_finished(turn: Mapping[str, Any]) -> None:
     served = f", served by the {turn['served_tier']} model" if turn.get("served_tier") else ""
     tokens = {key: sum(t[key] for t in turn["tokens"].values()) for key in ("prompt", "completion")}
     print(f"#{turn['id']} finished: {_words(turn['outcome'])}{served}, {_turn_tokens(tokens)}")
+    why = turn.get("why") or {}
+    if why.get("error"):
+        print(f"    {why['headline']}: {why['error']}")
 
 
 def _words(outcome: Optional[str]) -> str:

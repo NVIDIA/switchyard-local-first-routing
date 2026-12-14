@@ -553,6 +553,54 @@ def test_a_turn_both_tiers_fail_tells_hermes_which_ran_out_of_credits(vgr):
     assert message.count("You exceeded your current quota") == 1
 
 
+def test_a_failing_local_model_is_flagged_with_why(vgr):
+    cfg, client, local, _ = vgr
+    local.status, local.error_body = 503, json.dumps({"error": {"message": "Loading model"}})
+    response = _ask(client, "What is 2+2?")
+    assert response.status_code == 200, response.text
+    assert response.headers[SELECTED_MODEL_HEADER] == cfg.cloud.model
+
+    state = sidecar.fetch_state(cfg)
+    alert = state["tier_alerts"]["local"]
+    assert alert["error"] == "HTTP 503: Loading model" and alert["failures"] >= 1
+    turn = state["turns"][0]
+    assert {s["error"] for s in turn["stages"] if s["tier"] == "local"} == {"HTTP 503: Loading model"}
+    assert turn["why"]["error"] == "HTTP 503: Loading model"
+    assert "HTTP 503: Loading model" in turn["why"]["summary"]
+
+
+def test_a_local_server_that_is_down_is_named_by_its_address(vgr):
+    cfg, client, local, _ = vgr
+    address = local.base_url.split("/")[2]
+    local.stop()
+    assert _ask(client, "What is 2+2?").headers[SELECTED_MODEL_HEADER] == cfg.cloud.model
+    state = sidecar.fetch_state(cfg)
+    assert state["tier_alerts"]["local"]["error"] == f"could not connect to {address}"
+    assert state["turns"][0]["why"]["error"] == f"could not connect to {address}"
+
+
+@pytest.mark.parametrize("vgr", ["managed"], indirect=True)
+def test_a_local_model_that_is_not_running_is_recorded_as_a_failed_call(vgr, monkeypatch):
+    cfg, client, local, _ = vgr
+    monkeypatch.setattr(sidecar, "managed_local_endpoint", lambda: None)
+    assert _ask(client, "What is 2+2?").headers[SELECTED_MODEL_HEADER] == cfg.cloud.model
+    state = sidecar.fetch_state(cfg)
+    assert state["tier_alerts"]["local"]["error"] == "the local model server is not running"
+    assert any(s["tier"] == "local" and s["error"] for s in state["turns"][0]["stages"])
+    assert local.requests == []
+
+
+def test_a_failing_cloud_model_is_flagged_when_the_local_model_covers_for_it(vgr):
+    cfg, client, _, cloud = vgr
+    cloud.status = 500
+    response = _ask(client, "What is 2+2? REFUTE")
+    assert response.status_code == 200, response.text
+    assert response.headers[SELECTED_MODEL_HEADER] == cfg.local.model
+    state = sidecar.fetch_state(cfg)
+    assert state["tier_alerts"]["cloud"]["error"] == "HTTP 500: mock tier failure"
+    assert {s["error"] for s in state["turns"][0]["stages"] if s["tier"] == "cloud"} == {"HTTP 500: mock tier failure"}
+
+
 def test_a_turn_both_tiers_refuse_for_lack_of_credit_names_both(vgr):
     _, client, local, cloud = vgr
     for tier in (local, cloud):

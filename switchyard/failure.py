@@ -8,6 +8,8 @@ provider's error. The tap puts the turn's finished tool calls ahead of that erro
 which Hermes shows under "Provider said:". Only tool names go in: the calls themselves are in
 the chat already, and Hermes classifies an error by its message, so it must not carry the
 calls' arbitrary text.
+
+It also words why one tier call failed, which the monitor keeps on the call and on the tier's health.
 """
 
 from __future__ import annotations
@@ -16,12 +18,19 @@ import json
 import re
 from collections import Counter
 from typing import Any, Dict, List, Mapping, Optional, Tuple
+from urllib.parse import urlsplit
+
+import httpx
 
 from .settings import ROLES
 
 _MAX_NAMES = 4
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
 _MAX_PROVIDER_MESSAGE = 300
+_DETAIL_CHARS = 200
+# A tier call that failed with one of these says the endpoint is down, refuses its credential, has
+# no such model or is overloaded; any other 4xx is a problem with that one request.
+_ENDPOINT_FAILURES = frozenset({401, 403, 404, 408, 429})
 # An account that cannot pay, as cloud providers word it; a retry cannot clear any of these.
 _NO_CREDIT_CODES = frozenset({
     "insufficient_quota", "insufficient_credits", "billing_not_active", "payment_required", "balance_depleted",
@@ -38,6 +47,44 @@ def annotates(status: int) -> bool:
     """Whether a failure with ``status`` is annotated. Hermes reads a 400's message length to tell a
     context overflow from a format error, so request errors are left as they are."""
     return status >= 500 or status in (401, 403, 429)
+
+
+def provider_detail(content: bytes) -> str:
+    """The provider's own error message from a refused request, shortened for one line."""
+    try:
+        body = json.loads(content)
+        error = body.get("error") if isinstance(body, dict) else None
+        text = (error.get("message") if isinstance(error, dict) else error) or body.get("message") or body.get("detail")
+    except (ValueError, AttributeError, UnicodeDecodeError):
+        text = content.decode("utf-8", errors="replace")
+    text = " ".join(str(text or "").split())
+    return text[:_DETAIL_CHARS] + ("..." if len(text) > _DETAIL_CHARS else "")
+
+
+def endpoint_failure(status: int) -> bool:
+    """Whether a tier call that ended with ``status`` says the tier's endpoint is failing."""
+    return status >= 500 or status in _ENDPOINT_FAILURES
+
+
+def http_cause(status: int, data: bytes) -> str:
+    """Why a tier call failed, in a line: its HTTP status and what the server said."""
+    detail = provider_detail(data) if data else ""
+    return f"HTTP {status}: {detail}" if detail else f"HTTP {status}"
+
+
+def connection_cause(error: Exception, url: str) -> str:
+    """Why a tier call got no complete response, in a line, naming the server it went to."""
+    parts = urlsplit(url)
+    where = parts.netloc or url
+    if isinstance(error, httpx.ConnectTimeout):
+        return f"connecting to {where} timed out"
+    if isinstance(error, httpx.ConnectError):
+        return f"could not connect to {where}"
+    if isinstance(error, httpx.ReadTimeout):
+        return f"{where} stopped sending"
+    if isinstance(error, (httpx.RemoteProtocolError, httpx.ReadError)):
+        return f"{where} closed the connection before the response finished"
+    return f"{type(error).__name__} from {where}"
 
 
 def out_of_credits(status: int, data: bytes) -> Optional[str]:

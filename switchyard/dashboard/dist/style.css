@@ -38,6 +38,8 @@
 .sy-chip-local { border-left: 3px solid #22c55e; }
 .sy-chip-cloud { border-left: 3px solid #60a5fa; }
 .sy-chip-running { animation: sy-pulse 1.2s ease-in-out infinite; }
+.sy-chip-failed { outline: 1px solid var(--color-destructive); }
+.sy-chip-failed .sy-chip-detail { color: var(--color-destructive); }
 .sy-chip-detail { font-weight: 600; }
 .sy-chip-ms { color: var(--color-muted-foreground); }
 
@@ -101,6 +103,7 @@
   color: var(--color-muted-foreground); }
 .sy-why-headline { font-weight: 600; }
 .sy-why-summary { margin-top: 0.15rem; }
+.sy-why-error { margin-top: 0.15rem; color: var(--color-destructive); font-family: monospace; }
 .sy-why-checks { list-style: none; margin: 0.3rem 0 0; padding: 0; display: flex; flex-direction: column; gap: 0.1rem; }
 .sy-why-mark { display: inline-block; width: 1.1rem; font-weight: 700; }
 .sy-why-mark-ok { color: #22c55e; }
