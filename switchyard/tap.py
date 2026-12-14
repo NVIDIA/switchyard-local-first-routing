@@ -778,9 +778,9 @@ class _Handler(BaseHTTPRequestHandler):
                     if call is not None:
                         call_error = failure.http_cause(status, data)
                         no_credit = failure.out_of_credits(status, data)
-                        if no_credit:
-                            # Switchyard retries a 429 and serves nothing in place of a 402; on a 403 it
-                            # goes straight to the other tier, held steps included.
+                        if no_credit or status == 401:
+                            # Switchyard retries a 429 and serves nothing in place of a 401 or 402; on a
+                            # 403 it goes straight to the other tier, held steps included.
                             status = 403
                     elif preset is not None and failure.annotates(status):
                         refused = monitor.out_of_credits(turn_id)

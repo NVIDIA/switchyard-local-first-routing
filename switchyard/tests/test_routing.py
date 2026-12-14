@@ -494,15 +494,15 @@ def test_streamed_turn_is_relayed_and_accounted(vgr):
 
 
 def test_a_failed_turn_names_the_tool_calls_that_already_ran(vgr):
-    _, client, _, cloud = vgr
-    cloud.status = 401
+    _, client, local, cloud = vgr
+    local.status = cloud.status = 401
     response = client.post("/chat/completions", json={"model": "switchyard/vgr", "messages": [
         {"role": "user", "content": "Tidy the folder. REFUTE"},
         {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {
             "name": "terminal", "arguments": '{"command": "rm -f a.txt"}'}}]},
         {"role": "tool", "tool_call_id": "c1", "content": ""},
     ]})
-    assert response.status_code == 401
+    assert response.status_code == 403
     message = response.json()["error"]["message"]
     assert message.startswith(
         "Before this error, 1 tool call for this message had already run, and nothing was undone: terminal. ")
@@ -590,15 +590,17 @@ def test_a_local_model_that_is_not_running_is_recorded_as_a_failed_call(vgr, mon
     assert local.requests == []
 
 
-def test_a_failing_cloud_model_is_flagged_when_the_local_model_covers_for_it(vgr):
+@pytest.mark.parametrize("status", [500, 401])
+def test_a_failing_cloud_model_is_flagged_when_the_local_model_covers_for_it(vgr, status):
     cfg, client, _, cloud = vgr
-    cloud.status = 500
+    cloud.status = status
     response = _ask(client, "What is 2+2? REFUTE")
     assert response.status_code == 200, response.text
     assert response.headers[SELECTED_MODEL_HEADER] == cfg.local.model
     state = sidecar.fetch_state(cfg)
-    assert state["tier_alerts"]["cloud"]["error"] == "HTTP 500: mock tier failure"
-    assert {s["error"] for s in state["turns"][0]["stages"] if s["tier"] == "cloud"} == {"HTTP 500: mock tier failure"}
+    error = f"HTTP {status}: mock tier failure"
+    assert state["tier_alerts"]["cloud"]["error"] == error
+    assert {s["error"] for s in state["turns"][0]["stages"] if s["tier"] == "cloud"} == {error}
 
 
 def test_a_turn_both_tiers_refuse_for_lack_of_credit_names_both(vgr):
