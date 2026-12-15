@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import select
 import socket
 import threading
@@ -34,10 +35,14 @@ class MockTier(ThreadingHTTPServer):
         self.stall = 0.0
         # Seconds a chat stream stays open after its [DONE], as a proxy such as llama-swap may keep it.
         self.linger = 0.0
-        # Set to an event to hold a chat stream after its first content event until the event is set.
+        # Set to an event to hold a chat stream after its first event until the event is set.
         self.midstream: Optional[threading.Event] = None
+        # Reasoning a draft or serving call sends before its answer, as a thinking model's reasoning_content.
+        self.thinking = ""
         # An HTTP error status every request fails with; 200 answers normally.
         self.status = 200
+        # An HTTP error status only the cloud's serving calls fail with, so its checks still answer.
+        self.serve_status = 200
         # The JSON body a failing status carries; empty for a generic error.
         self.error_body = ""
         # False plays a server whose replies carry no logprobs, as a thinking model's do.
@@ -88,16 +93,20 @@ class _Handler(BaseHTTPRequestHandler):
             "originator": self.headers.get("originator"),
         })
         refused = self.server.stream_only and self.path.endswith("/responses") and not body.get("stream")
-        if self.server.status != 200 or refused:
+        stage = stages.classify("local" if self.server.name == "local" else "cloud", body)
+        serving = stage == stages.CLOUD_SERVE and self.server.serve_status != 200
+        status = self.server.serve_status if serving else self.server.status
+        if status != 200 or refused:
             payload = (json.dumps({"detail": "Stream must be set to true"}) if refused else self.server.error_body
                        or json.dumps({"error": {"message": "mock tier failure"}})).encode()
-            self.send_response(400 if refused else self.server.status)
+            self.send_response(400 if refused else status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
             return
         text, refuted = _reply(self.server, body)
+        thinking = self.server.thinking if stage in stages.WORK_STAGES else ""
         if self.server.stall and not body.get("stream") and self._caller_hung_up(self.server.stall):
             self.server.abandoned.set()
             return
@@ -124,7 +133,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "top_logprobs": [{"token": token, "logprob": math.log(p)} for token, p in alternatives],
             }]}
         if body.get("stream"):
-            self._stream(body, text, usage)
+            self._stream(body, text, usage, thinking)
             return
         payload = json.dumps({
             "id": "mock", "object": "chat.completion", "model": body.get("model"),
@@ -140,7 +149,7 @@ class _Handler(BaseHTTPRequestHandler):
         readable, _, _ = select.select([self.connection], [], [], seconds or self.server.hold)
         return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
 
-    def _stream(self, body: Dict[str, Any], text: str, usage: Dict[str, Any]) -> None:
+    def _stream(self, body: Dict[str, Any], text: str, usage: Dict[str, Any], thinking: str = "") -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
@@ -152,6 +161,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return
         model = body.get("model")
         events = [
+            *({"choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": piece}, "finish_reason": None}]}
+              for piece in re.findall(r"\S+\s*", thinking)),
             {"choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}]},
             {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
             {"choices": [], "usage": usage},

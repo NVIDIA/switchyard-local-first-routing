@@ -301,6 +301,22 @@ class Monitor:
             turn = self._active.get(turn_id) if turn_id is not None else None
             return turn["cloud_stalled_s"] if turn is not None else None
 
+    def escalation_why(self, turn_id: Optional[int]) -> Optional[Dict[str, Any]]:
+        """Why the running VGR turn ``turn_id`` is going to the cloud, from its calls and decision so far."""
+        if self._read_decisions is not None:
+            self._read_decisions()
+        with self._lock:
+            turn = self._active.get(turn_id) if turn_id is not None else None
+            if turn is None:
+                return None
+            return self._explain({**turn, "stages": list(turn["stages"]), "served_tier": "cloud"})
+
+    def served_tier(self, turn_id: Optional[int], served_model: Optional[str]) -> Optional[str]:
+        """The tier that served ``served_model`` for the running turn ``turn_id``."""
+        with self._lock:
+            turn = self._active.get(turn_id) if turn_id is not None else None
+            return self._tier_of(served_model, turn) if turn is not None else None
+
     def attach_decisions(self, read: Callable[[], None]) -> None:
         """``read`` delivers any decision lines logged so far to :meth:`record_decision`."""
         self._read_decisions = read

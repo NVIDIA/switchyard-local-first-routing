@@ -164,6 +164,24 @@ def test_vgr_tells_a_new_user_how_long_a_reply_can_take():
     assert sy_settings.setup_note("llm_classifier", {}) is None
 
 
+def test_only_an_active_vgr_preset_streams_the_local_models_thinking_before_vgr_decides():
+    import tomllib
+
+    def load(**options):
+        return _load(presets={"p": {"algorithm": "vgr", "options": options}})
+
+    assert "only its thinking streams" in sy_settings.setup_note("vgr", load().default.route)
+    # Shadow and off never serve the draft, so its thinking must not reach the chat.
+    assert not sy_settings.streams_thinking("vgr", load(mode="shadow").default.route)
+    quiet = load(stream_thinking=False)
+    assert "no text streaming" in sy_settings.setup_note("vgr", quiet.default.route)
+    # Switchyard refuses a route key it does not know.
+    routes = tomllib.loads(sy_settings.render_switchyard_toml(quiet, upstream_names=True))["routes"]
+    assert sy_settings.STREAM_THINKING_KEY not in routes["p"]
+    with pytest.raises(sy_settings.SettingsError, match="stream_thinking must be true or false"):
+        load(stream_thinking="no")
+
+
 def test_vgr_lets_the_local_model_attempt_images_only_when_it_reads_them():
     import dataclasses
     import tomllib
