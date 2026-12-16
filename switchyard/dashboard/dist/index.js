@@ -73,6 +73,7 @@
 
   // What one call found, in words: the trajectory judge's P(yes) is the odds the work is going wrong.
   function stageDetail(s) {
+    if (s.error) return "failed";
     if (s.tool_call) return "tool call";
     if (s.stage === "trajectory_judge") return s.p_yes != null ? "escalate " + pct(s.p_yes) : "no score";
     if (s.stage === "readout" || s.stage === "deliberation_verdict") return s.p_yes != null ? pct(s.p_yes) + " sure" : "no clear yes/no";
@@ -84,9 +85,10 @@
     const s = props.stage;
     const detail = stageDetail(s);
     return h("span", {
-      className: "sy-chip sy-chip-" + s.tier + (s.status === "running" ? " sy-chip-running" : ""),
+      className: "sy-chip sy-chip-" + s.tier + (s.status === "running" ? " sy-chip-running" : "") +
+        (s.error ? " sy-chip-failed" : ""),
       title: s.label + " on " + s.model + " (" + s.prompt_tokens + " in / " + s.completion_tokens + " out" +
-        (s.estimated ? ", estimated" : "") + ")",
+        (s.estimated ? ", estimated" : "") + ")" + (s.error ? "\nFailed: " + s.error : ""),
     },
       h("span", { className: "sy-chip-name" }, s.label),
       detail ? h("span", { className: "sy-chip-detail" }, detail) : null,
@@ -407,6 +409,7 @@
         h("span", { className: "sy-why-label" }, why.served === "cloud" ? "Why cloud" : "Why local"),
         h("span", { className: "sy-why-headline" }, why.headline)),
       h("div", { className: "sy-why-summary" }, why.summary),
+      why.error ? h("div", { className: "sy-why-error" }, why.error) : null,
       why.checks.length ? h("ul", { className: "sy-why-checks" }, why.checks.map(function (c, i) {
         const mark = CHECK_MARKS[String(c.ok)] || CHECK_MARKS.null;
         return h("li", { key: i },
@@ -574,6 +577,20 @@
             role.charAt(0).toUpperCase() + role.slice(1) + " model out of credits: " + data.config[tier].model +
             " refused its last call, so its turns fall back to the " + other + " model. Add credits or set another " +
             role + " model with hermes switchyard setup. Its provider said: " + alert.message);
+        }) : null,
+        data && data.configured && data.state ? ["local", "cloud"].map(function (tier) {
+          const alert = (data.state.tier_alerts || {})[tier];
+          if (!alert) return null;
+          const pin = data.state.pin;
+          const consequence = pin
+            ? (pin === tier ? " Every request is pinned to it, so chats fail until it answers." : "")
+            : tier === "local" ? " Its steps go to the cloud model instead."
+              : " Steps VGR sends to the cloud model fall back to the local model, unchecked.";
+          return h("div", { key: "failing-" + tier, className: "sy-error" },
+            (tier === "local" ? "Local" : "Cloud") + " model failing: " + data.config[tier].model + ". " +
+            (alert.failures > 1 ? "Its last " + alert.failures + " calls failed" : "Its last call failed") +
+            (alert.at ? " (latest " + ago(alert.at, data.state.now) + ")" : "") + ": " +
+            (alert.error || "an error").replace(/\.+$/, "") + "." + consequence);
         }) : null,
         data && data.configured ? (data.config.warnings || []).map(function (w, i) {
           return h("div", { key: i, className: "sy-warning" }, w);

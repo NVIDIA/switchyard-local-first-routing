@@ -445,6 +445,8 @@ class TapServer(SidecarHTTPServer):
             "cloud": cloud_base_url.rstrip("/"),
         }
         self.endpoints = dict(endpoints or {})
+        # Per resolved tier, why its latest resolve found no endpoint to send to.
+        self.down: Dict[str, str] = {}
         self.stream_only = frozenset(stream_only)
         self.presets = presets
         self.drafts = _Drafts()
@@ -503,10 +505,13 @@ class TapServer(SidecarHTTPServer):
         if route in self.endpoints:
             try:
                 endpoint = self.endpoints[route]()
+                why = f"the {route} model server is not running"
             except Exception as error:  # a resolver failure is a tier that is down
                 logger.warning("switchyard tap: the %s tier's endpoint did not resolve: %s", route, error)
                 endpoint = None
+                why = f"Hermes did not give Switchyard the {route} model's address or credential ({type(error).__name__})"
             if endpoint is None:
+                self.down[route] = why
                 return route, None, {}
             base_url, credentials = endpoint
             return route, f"{base_url.rstrip('/')}/{rest}{query}", dict(credentials)
@@ -557,7 +562,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._serve_monitor(method)
             return
         if upstream is None:
-            self._send_json(503, {"error": f"the {route} model server is not running"})
+            message = self.server.down.get(route) or f"the {route} model server is not running"
+            again = route in self.server.monitor.tier_failures(self.server.turn_of(self.headers.get(REQUEST_ID_HEADER)))
+            self._note_unreachable(route, message)
+            # 403: Switchyard goes straight to the other tier instead of retrying (see _proxy).
+            self._send_json(403 if again else 503, {"error": message})
             return
         length = int(self.headers.get("content-length") or 0)
         if length > _MAX_BODY_BYTES:
@@ -565,6 +574,18 @@ class _Handler(BaseHTTPRequestHandler):
             return
         raw = self.rfile.read(length) if length else b""
         self._proxy(method, route, upstream, raw, credentials)
+
+    def _note_unreachable(self, route: str, message: str) -> None:
+        """Record a completion call to a tier whose server is not running as a failed call of its turn."""
+        length = int(self.headers.get("content-length") or 0)
+        if not urlsplit(self.path).path.endswith(_COMPLETION_PATHS) or length > _MAX_BODY_BYTES:
+            return
+        try:
+            body = json.loads(self.rfile.read(length)) if length else {}
+        except (ValueError, UnicodeDecodeError):
+            body = {}
+        self.server.monitor.tier_unreachable(route, body if isinstance(body, dict) else {},
+                                             self.server.turn_of(self.headers.get(REQUEST_ID_HEADER)), message)
 
     def _trusted_origin(self) -> bool:
         # Browsers always send Origin on cross-site requests; no legitimate caller of
@@ -701,7 +722,9 @@ class _Handler(BaseHTTPRequestHandler):
             headers[REQUEST_ID_HEADER] = f"{_TURN_PREFIX}{tier_turn}"
         headers["accept-encoding"] = "identity"
         status, served_model, accumulator = 502, None, _Accumulator()
+        relayed: Optional[int] = None  # the status Switchyard gets in place of the tier's own, which the call keeps
         no_credit: Optional[str] = None  # a tier's provider message refusing for lack of credit
+        call_error: Optional[str] = None  # why the tier call failed, in a line
         headers_sent = False
         delivered = False  # the caller has the stream's terminal event, so a hang-up after it cancels nothing
         hang_up = _HangUp(self.connection)
@@ -723,6 +746,7 @@ class _Handler(BaseHTTPRequestHandler):
                 tool_call=accumulator.tool_call,
                 p_yes=accumulator.p_yes,
                 out_of_credits=no_credit,
+                error=call_error,
             )
 
         try:
@@ -750,20 +774,31 @@ class _Handler(BaseHTTPRequestHandler):
                     accumulator.feed_sse(b"\n")
                     streaming = False
                     status, data = _completed(accumulator.response)
+                    if status >= 400:
+                        call_error = failure.http_cause(status, data)
                 if not streaming and status >= 400 and data is None:
                     data = response.read()
                     if call is not None:
+                        call_error = failure.http_cause(status, data)
                         no_credit = failure.out_of_credits(status, data)
-                        if no_credit:
-                            # Switchyard retries a 429 and serves nothing in place of a 402; on a 403 it
-                            # goes straight to the other tier, held steps included.
-                            status = 403
+                        # The turn already gave this tier its retry; a tier that keeps failing must not
+                        # hold the turn through every retry Switchyard would make.
+                        again = (status >= 500 or status == 408) and route in monitor.tier_failures(tier_turn)
+                        if no_credit or status == 401 or again:
+                            # Switchyard retries a 429 and serves nothing in place of a 401 or 402; on a
+                            # 403 it goes straight to the other tier, held steps included.
+                            relayed = 403
                     elif preset is not None and failure.annotates(status):
                         refused = monitor.out_of_credits(turn_id)
-                        data = failure.annotate(data, body, refused)
+                        # Hermes backs off a 429 and retries it, which is still the right call.
+                        failing = None if refused or status == 429 else monitor.tier_failures(turn_id)
+                        data = failure.annotate(data, body, refused, failing)
                         if refused:
                             status = 402  # billing to Hermes, which does not retry it
-                self.send_response(status)
+                        elif failing and status in (401, 403):
+                            # A tier's refusal, which the tap hands Switchyard as a 403, not Hermes's key.
+                            status = 502
+                self.send_response(relayed or status)
                 headers_sent = True
                 for key, value in response.headers.items():
                     if key.lower() not in _HOP_BY_HOP and not (assembled and key.lower() == "content-type"):
@@ -782,6 +817,9 @@ class _Handler(BaseHTTPRequestHandler):
                         if captured is not None:
                             captured.append(chunk)
                         if accumulator.ended:
+                            if call is not None and (accumulator.response or {}).get("status") == "failed":
+                                status, failed = _completed(accumulator.response)
+                                call_error = failure.provider_detail(failed) or "the response failed"
                             # Recorded before the caller sees the end, which can finish the turn at once.
                             close_call(status)
                             if captured is not None and status == 200:
@@ -793,6 +831,8 @@ class _Handler(BaseHTTPRequestHandler):
                         # An upstream or proxy (llama-swap) can hold a finished stream open; nothing follows its end.
                         if delivered:
                             break
+                    if call is not None and status < 400 and not delivered:
+                        call_error, status = failure.unfinished_cause(upstream), 502
                     self.wfile.write(b"0\r\n\r\n")
                 else:
                     if data is None:
@@ -816,13 +856,17 @@ class _Handler(BaseHTTPRequestHandler):
                 idle = route == "cloud" and isinstance(error, httpx.ReadTimeout)
                 if idle:
                     monitor.note_cloud_stall(tier_turn, int(_CLOUD_TIMEOUT.read))
+                call_error = _stall_message(int(_CLOUD_TIMEOUT.read)) if idle else failure.connection_cause(error, upstream)
                 if headers_sent:
                     self.close_connection = True
+                    if not delivered:
+                        status = 502  # the response broke off; what reached the caller is not a whole answer
                 else:
+                    again = not idle and call is not None and route in monitor.tier_failures(tier_turn)
                     status = 502
                     message = (_stall_message(int(_CLOUD_TIMEOUT.read)) if idle
                                else f"upstream unavailable: {type(error).__name__}")
-                    self._send_json(502, {"error": {"message": message}})
+                    self._send_json(403 if again else 502, {"error": {"message": message}})
         except (BrokenPipeError, ConnectionResetError):
             status = status if delivered else CLIENT_CLOSED
         finally:

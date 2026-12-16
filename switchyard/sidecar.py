@@ -851,20 +851,6 @@ _ACCOUNT_PROBES = {
     "anthropic_messages": ("/v1/messages", lambda model, local: {
         "model": model, "messages": [{"role": "user", "content": "Reply with: ok"}], "max_tokens": 1}),
 }
-_DETAIL_CHARS = 200
-
-
-def _provider_detail(content: bytes) -> str:
-    """The provider's own error message from a refused request, shortened for one line."""
-    try:
-        body = json.loads(content)
-        error = body.get("error") if isinstance(body, dict) else None
-        text = (error.get("message") if isinstance(error, dict) else error) or body.get("message") or body.get("detail")
-    except (ValueError, AttributeError):
-        text = content.decode("utf-8", errors="replace")
-    text = " ".join(str(text or "").split())
-    return text[:_DETAIL_CHARS] + ("..." if len(text) > _DETAIL_CHARS else "")
-
 
 def _account_endpoint(tier: sy_settings.Tier) -> Tuple[str, Dict[str, str]]:
     from agent.secret_scope import get_secret
@@ -907,7 +893,7 @@ def _account_warning(name: str, tier: sy_settings.Tier) -> Optional[str]:
     stream_only = tier.source == "provider" and tier.provider.lower() in sy_settings.STREAM_ONLY_PROVIDERS
     # A timeout, conflict, rate limit or server error passes; it says nothing about the URL, model or key.
     if 400 <= response.status_code < 500 and response.status_code not in (408, 409, 429) and not stream_only:
-        detail = _provider_detail(response.content)
+        detail = failure.provider_detail(response.content)
         responses = (f" If it needs the Responses API, run `hermes switchyard setup --{name}-format openai_responses`."
                      if tier.source == "url" and tier.format == "openai_chat" else "")
         return (f"The {role} model {tier.model} refused a test request (HTTP {response.status_code}"

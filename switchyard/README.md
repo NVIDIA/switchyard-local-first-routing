@@ -129,7 +129,12 @@ without VGR checks, unless they include images or you chose
 - **Escalating doesn't undo tool calls.** The cloud model continues from the
   commands and edits the local model already ran.
 - **If the cloud model fails**, the local model answers that step unchecked,
-  and the Monitor shows **Local after cloud failure**.
+  the Monitor shows **Local after cloud failure**, and the reply opens with a
+  **Fell back to** line naming the error.
+- **If a model's server fails**, the Switchyard page shows which model is
+  failing, how many calls in a row failed and the latest error, until it
+  answers again. After a local failure, VGR skips the local model for a while,
+  so the alert can stay up for a short time after the server is back.
 
 ### Subscription sign-ins
 
@@ -226,7 +231,21 @@ The **Monitor** tab shows the current turn, tokens and time per model, the
 routing timeline and why turns went to the cloud. **Open in browser** opens the
 same view in the web dashboard (<http://127.0.0.1:9119/switchyard>). A line at
 the top of each escalated reply says when and why, with **Why?** linking to the
-Monitor; Switchyard strips it from what models are sent.
+Monitor; Switchyard strips it from what models are sent. When a model's
+failure caused the change, the line names the error, such as `HTTP 503: Loading
+model` or `could not connect to 127.0.0.1:8080`, and the Monitor marks the call
+that failed.
+
+In the classic CLI, Switchyard prints a line when a model starts failing and
+another when it answers again. When the turn runs in the Hermes gateway, these
+lines arrive as plugin cards after the turn, which needs the
+`conversation.cards` permission: grant it when installing, or with
+`hermes plugins enable nvidia-switchyard`. `hermes switchyard status` lists any
+model that is failing, and `hermes switchyard watch` prints the change as it
+happens.
+
+When both models fail, the error names each model's error, and Hermes does not
+retry the turn.
 
 Switchyard keeps its records in `<HERMES_HOME>/switchyard/`: `events.jsonl` has
 one line per turn (rotated to `events.jsonl.1` at 5 MB), and `sidecar.log` has

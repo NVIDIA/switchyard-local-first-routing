@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 
+import httpx
+
 from plugins.switchyard import failure
 
 
@@ -57,6 +59,25 @@ def test_the_note_leads_the_error_message_and_request_errors_are_left_alone():
     assert failure.annotate(b"not json", body) == b"not json"
     assert [status for status in (400, 401, 403, 404, 413, 429, 500, 503) if failure.annotates(status)] == [
         401, 403, 429, 500, 503]
+
+
+def test_a_failed_tier_call_is_worded_by_its_status_or_connection():
+    assert failure.http_cause(503, b'{"error": {"message": "Loading\\n model"}}') == "HTTP 503: Loading model"
+    assert failure.http_cause(502, b"") == "HTTP 502"
+    assert failure.http_cause(500, b"<html>Bad Gateway</html>") == "HTTP 500: <html>Bad Gateway</html>"
+    url = "http://127.0.0.1:8080/v1/chat/completions"
+    assert failure.connection_cause(httpx.ConnectError("refused"), url) == "could not connect to 127.0.0.1:8080"
+    assert failure.connection_cause(httpx.ConnectTimeout("slow"), url) == "connecting to 127.0.0.1:8080 timed out"
+    assert failure.connection_cause(httpx.RemoteProtocolError("eof"), url) == (
+        "127.0.0.1:8080 closed the connection before the response finished")
+    keyed = "https://user:secret@llm.example.com/v1/chat/completions"
+    assert failure.connection_cause(httpx.ConnectError("refused"), keyed) == "could not connect to llm.example.com"
+    assert failure.unfinished_cause(url) == "127.0.0.1:8080 ended the stream before the response finished"
+    assert failure.failing_message({"cloud": "HTTP 500.", "local": "HTTP 503: Loading model"}) == (
+        "Both of Switchyard's models failed. Local model: HTTP 503: Loading model. Cloud model: HTTP 500.")
+    assert failure.failing_message({"cloud": "HTTP 401"}) == "Switchyard's model failed. Cloud model: HTTP 401."
+    assert [failure.endpoint_failure(s) for s in (400, 401, 404, 413, 429, 499, 500)] == [
+        False, True, True, False, True, False, True]
 
 
 def test_a_tier_out_of_credits_is_named_and_its_provider_quoted_once():

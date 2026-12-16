@@ -25,7 +25,7 @@ import pytest
 pytest.importorskip("switchyard_rust.server")
 
 from plugins.switchyard import settings as sy_settings  # noqa: E402
-from plugins.switchyard import escalation, providers, sidecar, stages, tap  # noqa: E402
+from plugins.switchyard import escalation, failure, providers, sidecar, stages, tap  # noqa: E402
 from plugins.switchyard.tap import SELECTED_MODEL_HEADER  # noqa: E402
 
 from .mock_tiers import MockTier  # noqa: E402
@@ -494,19 +494,37 @@ def test_streamed_turn_is_relayed_and_accounted(vgr):
 
 
 def test_a_failed_turn_names_the_tool_calls_that_already_ran(vgr):
-    _, client, _, cloud = vgr
-    cloud.status = 401
+    _, client, local, cloud = vgr
+    local.status = cloud.status = 401
     response = client.post("/chat/completions", json={"model": "switchyard/vgr", "messages": [
         {"role": "user", "content": "Tidy the folder. REFUTE"},
         {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {
             "name": "terminal", "arguments": '{"command": "rm -f a.txt"}'}}]},
         {"role": "tool", "tool_call_id": "c1", "content": ""},
     ]})
-    assert response.status_code == 401
+    # The tiers' 401s, not Switchyard refusing Hermes's own key.
+    assert response.status_code == 502
     message = response.json()["error"]["message"]
     assert message.startswith(
         "Before this error, 1 tool call for this message had already run, and nothing was undone: terminal. ")
     assert "rm -f" not in message
+
+
+def test_a_turn_both_models_fail_names_each_error_without_retrying_each_tier_again(vgr):
+    cfg, client, local, cloud = vgr
+    local.status, cloud.status = 503, 500
+    started = time.monotonic()
+    response = _ask(client, "What is the capital of France?")
+    assert response.status_code >= 500, response.text
+    error = response.json()["error"]
+    assert error["message"] == ("Both of Switchyard's models failed. Local model: HTTP 503: mock tier failure. "
+                                "Cloud model: HTTP 500: mock tier failure.")
+    assert error["code"] == failure.TIERS_FAILED_CODE
+    assert len(local.requests) <= 2 and len(cloud.requests) <= 2, (len(local.requests), len(cloud.requests))
+    assert time.monotonic() - started < 20
+    # The 403 that stops Switchyard retrying a tier is not what the tier said.
+    turn = sidecar.fetch_state(cfg)["turns"][0]
+    assert {(s["tier"], s["status"]) for s in turn["stages"]} == {("local", "http_503"), ("cloud", "http_500")}
 
 
 _NO_CREDIT = json.dumps({"error": {
@@ -551,6 +569,69 @@ def test_a_turn_both_tiers_fail_tells_hermes_which_ran_out_of_credits(vgr):
     message = response.json()["error"]["message"]
     assert "capable model is out of credits (insufficient_quota), and no other model answered" in message
     assert message.count("You exceeded your current quota") == 1
+
+
+def test_a_failing_local_model_is_flagged_with_why(vgr):
+    cfg, client, local, _ = vgr
+    local.status, local.error_body = 503, json.dumps({"error": {"message": "Loading model"}})
+    response = _ask(client, "What is 2+2?")
+    assert response.status_code == 200, response.text
+    assert response.headers[SELECTED_MODEL_HEADER] == cfg.cloud.model
+
+    state = sidecar.fetch_state(cfg)
+    alert = state["tier_alerts"]["local"]
+    assert alert["error"] == "HTTP 503: Loading model" and alert["failures"] >= 1
+    turn = state["turns"][0]
+    assert {s["error"] for s in turn["stages"] if s["tier"] == "local"} == {"HTTP 503: Loading model"}
+    assert turn["why"]["error"] == "HTTP 503: Loading model"
+    assert "HTTP 503: Loading model" in turn["why"]["summary"]
+
+
+def test_a_local_server_that_is_down_is_named_by_its_address(vgr):
+    cfg, client, local, _ = vgr
+    address = local.base_url.split("/")[2]
+    local.stop()
+    assert _ask(client, "What is 2+2?").headers[SELECTED_MODEL_HEADER] == cfg.cloud.model
+    state = sidecar.fetch_state(cfg)
+    assert state["tier_alerts"]["local"]["error"] == f"could not connect to {address}"
+    assert state["turns"][0]["why"]["error"] == f"could not connect to {address}"
+
+
+@pytest.mark.parametrize("vgr", ["managed"], indirect=True)
+def test_a_local_model_that_is_not_running_is_recorded_as_a_failed_call(vgr, monkeypatch):
+    cfg, client, local, _ = vgr
+    monkeypatch.setattr(sidecar, "managed_local_endpoint", lambda: None)
+    assert _ask(client, "What is 2+2?").headers[SELECTED_MODEL_HEADER] == cfg.cloud.model
+    state = sidecar.fetch_state(cfg)
+    assert state["tier_alerts"]["local"]["error"] == "the local model server is not running"
+    assert any(s["tier"] == "local" and s["error"] for s in state["turns"][0]["stages"])
+    assert local.requests == []
+
+
+@pytest.mark.parametrize("status", [500, 401])
+def test_a_failing_cloud_model_is_flagged_when_the_local_model_covers_for_it(vgr, status):
+    cfg, client, _, cloud = vgr
+    cloud.status = status
+    response = _ask(client, "What is 2+2? REFUTE")
+    assert response.status_code == 200, response.text
+    assert response.headers[SELECTED_MODEL_HEADER] == cfg.local.model
+    state = sidecar.fetch_state(cfg)
+    error = f"HTTP {status}: mock tier failure"
+    assert state["tier_alerts"]["cloud"]["error"] == error
+    assert {s["error"] for s in state["turns"][0]["stages"] if s["tier"] == "cloud"} == {error}
+
+
+def test_a_tier_stream_that_ends_without_its_final_event_is_a_failed_call(vgr):
+    cfg, client, _, cloud = vgr
+    cloud.cut_short = True
+    with client.stream("POST", "/chat/completions", json={
+        "model": CLOUD_ONLY, "messages": [{"role": "user", "content": "What is 2+2?"}], "stream": True,
+    }) as response:
+        "".join(response.iter_text())
+    state = sidecar.fetch_state(cfg)
+    error = f"127.0.0.1:{cloud.server_address[1]} ended the stream before the response finished"
+    assert state["tier_alerts"]["cloud"]["error"] == error
+    assert {s["status"] for s in state["turns"][0]["stages"] if s["tier"] == "cloud"} == {"http_502"}
 
 
 def test_a_turn_both_tiers_refuse_for_lack_of_credit_names_both(vgr):

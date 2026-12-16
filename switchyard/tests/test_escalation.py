@@ -94,6 +94,7 @@ def test_a_tier_without_credit_is_named_when_the_other_one_answers(monkeypatch):
         assert (change["escalated"], change["model"]) == (served == "cloud", model)
         assert change["why"]["headline"] == f"{role} model is out of credits"
         assert change["why"]["summary"].startswith(f"The {other} model answered in its place.")
+        assert change["why"]["error"] == "You exceeded your current quota"
         assert state["credit_alerts"] == {refused: {"message": "You exceeded your current quota",
                                                     "at": state["credit_alerts"][refused]["at"]}}
         assert state["turns"][0]["stages"][0]["status"] == "out_of_credits"
@@ -101,6 +102,126 @@ def test_a_tier_without_credit_is_named_when_the_other_one_answers(monkeypatch):
         clear = monitor.begin_call(refused, {"messages": []})
         monitor.end_call(clear, status=200, usage=None, text="ok", tool_call=False, p_yes=None)
         assert monitor.snapshot()["credit_alerts"] == {}
+
+
+def test_a_cloud_failure_the_local_model_covers_is_shown_even_after_a_local_step(monkeypatch):
+    monkeypatch.setattr(escalation, "_CLOCK_SLACK_S", 0)
+    monitor = _monitor()
+    _request(monitor, "s1", "local", "decided")
+    started_at = time.time()
+    turn = monitor.begin_turn({"messages": [{"role": "user", "content": "fix the build"}]}, "s1", "vgr")
+    _fail(monitor, "cloud", 500, "HTTP 500: overloaded", turn)
+    _fail(monitor, "local", 200, None, turn)
+    monitor.record_decision({"session_id": "s1", "reason": "decided", "branch": "answer", "served": "cloud",
+                             "at": time.time()})
+    monitor.end_turn(turn, status=200, served_model="qwen")
+    found = escalation.since(monitor.snapshot(), "s1", started_at)
+
+    change, = found["changes"]
+    assert (change["kind"], change["escalated"], change["model"]) == ("fallback", False, "qwen")
+    assert change["why"]["headline"] == "Cloud model failed, so the local model answered"
+    assert change["why"]["error"] == "HTTP 500: overloaded"
+    assert escalation.notice_text(change) == (
+        "Switchyard fell back to qwen: Cloud model failed, so the local model answered (HTTP 500: overloaded)")
+    marked = escalation.mark_reply("done", found)
+    assert marked.startswith('::switchyard-route{change="fallback" tier="local" model="qwen"')
+    assert marked.endswith('error="HTTP 500: overloaded"}\n\ndone')
+    assert escalation.unmark(marked) == "done"
+
+
+def _fail(monitor: Monitor, tier: str, status: int, error: Optional[str] = None, turn: Optional[int] = None) -> None:
+    call = monitor.begin_call(tier, {"messages": []}, turn)
+    monitor.end_call(call, status=status, usage=None, text="", tool_call=False, p_yes=None, error=error)
+
+
+def test_only_failures_that_say_the_endpoint_is_failing_raise_its_alert():
+    monitor = _monitor()
+    _fail(monitor, "local", 400, "HTTP 400: context too long")
+    _fail(monitor, "local", 499)
+    assert monitor.snapshot()["tier_alerts"] == {}
+
+    _fail(monitor, "local", 502, "could not connect to 127.0.0.1:8080")
+    _fail(monitor, "local", 503, "HTTP 503: Loading model")
+    _fail(monitor, "cloud", 401)
+    alerts = monitor.snapshot()["tier_alerts"]
+    assert (alerts["local"]["failures"], alerts["local"]["error"]) == (2, "HTTP 503: Loading model")
+    assert alerts["local"]["since"] <= alerts["local"]["at"]
+    assert alerts["cloud"]["error"] == "HTTP 401"
+
+    # A replayed draft reached no model, so it says nothing about the endpoint.
+    replay = monitor.begin_call("local", {"messages": []})
+    monitor.end_call(replay, status=200, usage=None, text="ok", tool_call=False, p_yes=None, replayed=True)
+    assert set(monitor.snapshot()["tier_alerts"]) == {"local", "cloud"}
+
+    _fail(monitor, "local", 200)
+    assert set(monitor.snapshot()["tier_alerts"]) == {"cloud"}
+
+
+def test_the_cli_says_once_when_a_tier_starts_failing_and_when_it_answers_again():
+    monitor = _monitor()
+    shown = []
+    notice = escalation.CliNotice(lambda: None, shown.append)
+    _fail(monitor, "local", 502, "could not connect to 127.0.0.1:8080")
+    notice.check_health(monitor.snapshot())
+    _fail(monitor, "local", 502, "could not connect to 127.0.0.1:8080")
+    notice.check_health(monitor.snapshot())
+    assert shown == ["Switchyard's local model (qwen) is failing. Its last call failed, the latest with: could not "
+                     "connect to 127.0.0.1:8080. Its steps go to the cloud model instead."]
+
+    _fail(monitor, "local", 200)
+    notice.check_health(monitor.snapshot())
+    notice.check_health(monitor.snapshot())
+    assert shown[1:] == ["Switchyard's local model (qwen) is answering again."]
+
+    _fail(monitor, "cloud", 500, "HTTP 500")
+    _fail(monitor, "cloud", 500, "HTTP 500")
+    notice.check_health({**monitor.snapshot(), "pin": "cloud"})
+    assert shown[2:] == ["Switchyard's cloud model (aws/anthropic/opus) is failing. Its last 2 calls failed, the "
+                         "latest with: HTTP 500. Every request is pinned to it, so chats fail until it answers."]
+
+    # A restarted sidecar starts with no alerts, which is not the cloud model answering again.
+    restarted = _monitor().snapshot()
+    notice.check_health({**restarted, "started_at": restarted["started_at"] + 1})
+    assert len(shown) == 3
+
+    # A provider message that ends its sentence gets no second period.
+    alert = {"failures": 1, "error": "HTTP 401: Incorrect API key provided."}
+    assert "HTTP 401: Incorrect API key provided. Steps VGR" in escalation.alert_text("cloud", alert, {})
+
+
+def test_a_gateway_run_cli_turn_gets_its_lines_as_cards_in_its_conversation(monkeypatch):
+    import plugins.switchyard as plugin
+
+    posted = []
+
+    class Ctx:
+        def post_card(self, card, *, session_key=None):
+            posted.append((session_key, card))
+            return {"ok": True}
+
+    monkeypatch.setattr(plugin, "_plugin_ctx", Ctx())
+    plugin._cli_shower("agent:main:local:dm:s1")("Switchyard's local model (qwen) is failing.")
+    plugin._cli_shower("")("no conversation to post to")
+    assert posted == [("agent:main:local:dm:s1", {"text": "Switchyard's local model (qwen) is failing."})]
+
+
+def test_a_turn_its_tiers_failed_is_not_retried_by_hermes():
+    import plugins.switchyard as plugin
+    from plugins.switchyard import failure
+    from plugins.switchyard import settings as sy_settings
+
+    body = {"error": {"message": "Both of Switchyard's models failed.", "code": failure.TIERS_FAILED_CODE}}
+    verdict = plugin._on_api_error_classification(provider=sy_settings.PROVIDER, status_code=502, error_body=body)
+    assert verdict["reason"] == "server_error" and verdict["retryable"] is False
+    assert verdict["error_context"]["display_message"].startswith("Both of Switchyard's models failed. Nothing answered")
+    assert "rejected" not in verdict["error_context"]["display_message"]
+    unwrapped = plugin._on_api_error_classification(provider=sy_settings.PROVIDER, status_code=502, error_body=body["error"])
+    assert unwrapped["error_context"] == verdict["error_context"]
+    raised = type("APIStatusError", (Exception,), {"body": body["error"]})()
+    from_error = plugin._on_api_error_classification(provider=sy_settings.PROVIDER, status_code=502, error_body={},
+                                                     error_code=failure.TIERS_FAILED_CODE, error=raised)
+    assert from_error["error_context"] == verdict["error_context"]
+    assert plugin._on_api_error_classification(provider="openai", status_code=502, error_body=body) is None
 
 
 def test_the_cli_notice_waits_for_the_request_and_shows_each_change_once(monkeypatch):
