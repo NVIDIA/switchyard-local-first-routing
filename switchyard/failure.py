@@ -199,6 +199,12 @@ def failing_message(failing: Mapping[str, str]) -> Optional[str]:
     return " ".join([lead, *lines])
 
 
+def tiers_failed_display(message: str) -> str:
+    """What Hermes tells the user about a turn :func:`failing_message` failed: that message, then what to do."""
+    return (f"{message.strip()} Nothing answered, and retrying won't help until one of them is back: "
+            "`hermes switchyard status` shows each model's state.")
+
+
 def annotate(data: bytes, body: Mapping[str, Any], no_credit: Optional[Mapping[str, str]] = None,
              failing: Optional[Mapping[str, str]] = None) -> bytes:
     """``data``, a failed completion's JSON error, with :func:`note` ahead of its message, and a tier's

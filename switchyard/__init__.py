@@ -179,15 +179,21 @@ def _on_api_error_classification(provider: Any = None, status_code: Any = None, 
                                  error_body: Any = None, **_: Any) -> Optional[Dict[str, Any]]:
     """End the turn on a refusing sidecar's answer: retrying, rotating the key or falling back changes nothing.
     A turn whose tiers failed after Switchyard retried each is not retried either; Hermes may still fall back."""
-    body_error = error_body.get("error") if isinstance(error_body, dict) else None
+    # The OpenAI SDK hands Hermes the body's ``error`` object itself; other clients pass the whole body.
+    body_error = (error_body.get("error", error_body) if isinstance(error_body, dict) else None)
     code = error_code or (body_error.get("code") if isinstance(body_error, dict) else None)
     if str(provider or "") != sy_settings.PROVIDER:
         return None
     from . import failure
 
     if code == failure.TIERS_FAILED_CODE:
-        return {"reason": "server_error", "retryable": False, "should_compress": False,
-                "should_rotate_credential": False, "should_fallback": True}
+        message = body_error.get("message") if isinstance(body_error, dict) else None
+        verdict = {"reason": "server_error", "retryable": False, "should_compress": False,
+                   "should_rotate_credential": False, "should_fallback": True}
+        if isinstance(message, str) and message.strip():
+            # Hermes shows display_message in place of its own "rejected the request" line.
+            verdict["error_context"] = {"display_message": failure.tiers_failed_display(message)}
+        return verdict
     if status_code != 403 or code != sy_settings.CONSENT_ERROR_CODE:
         return None
     return {"reason": "unknown", "retryable": False, "should_compress": False,

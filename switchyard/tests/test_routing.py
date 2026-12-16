@@ -511,7 +511,7 @@ def test_a_failed_turn_names_the_tool_calls_that_already_ran(vgr):
 
 
 def test_a_turn_both_models_fail_names_each_error_without_retrying_each_tier_again(vgr):
-    _, client, local, cloud = vgr
+    cfg, client, local, cloud = vgr
     local.status, cloud.status = 503, 500
     started = time.monotonic()
     response = _ask(client, "What is the capital of France?")
@@ -522,6 +522,9 @@ def test_a_turn_both_models_fail_names_each_error_without_retrying_each_tier_aga
     assert error["code"] == failure.TIERS_FAILED_CODE
     assert len(local.requests) <= 2 and len(cloud.requests) <= 2, (len(local.requests), len(cloud.requests))
     assert time.monotonic() - started < 20
+    # The 403 that stops Switchyard retrying a tier is not what the tier said.
+    turn = sidecar.fetch_state(cfg)["turns"][0]
+    assert {(s["tier"], s["status"]) for s in turn["stages"]} == {("local", "http_503"), ("cloud", "http_500")}
 
 
 _NO_CREDIT = json.dumps({"error": {

@@ -722,6 +722,7 @@ class _Handler(BaseHTTPRequestHandler):
             headers[REQUEST_ID_HEADER] = f"{_TURN_PREFIX}{tier_turn}"
         headers["accept-encoding"] = "identity"
         status, served_model, accumulator = 502, None, _Accumulator()
+        relayed: Optional[int] = None  # the status Switchyard gets in place of the tier's own, which the call keeps
         no_credit: Optional[str] = None  # a tier's provider message refusing for lack of credit
         call_error: Optional[str] = None  # why the tier call failed, in a line
         headers_sent = False
@@ -786,7 +787,7 @@ class _Handler(BaseHTTPRequestHandler):
                         if no_credit or status == 401 or again:
                             # Switchyard retries a 429 and serves nothing in place of a 401 or 402; on a
                             # 403 it goes straight to the other tier, held steps included.
-                            status = 403
+                            relayed = 403
                     elif preset is not None and failure.annotates(status):
                         refused = monitor.out_of_credits(turn_id)
                         # Hermes backs off a 429 and retries it, which is still the right call.
@@ -797,7 +798,7 @@ class _Handler(BaseHTTPRequestHandler):
                         elif failing and status in (401, 403):
                             # A tier's refusal, which the tap hands Switchyard as a 403, not Hermes's key.
                             status = 502
-                self.send_response(status)
+                self.send_response(relayed or status)
                 headers_sent = True
                 for key, value in response.headers.items():
                     if key.lower() not in _HOP_BY_HOP and not (assembled and key.lower() == "content-type"):
