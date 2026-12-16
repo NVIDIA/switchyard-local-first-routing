@@ -217,6 +217,10 @@ def test_a_turn_its_tiers_failed_is_not_retried_by_hermes():
     assert "rejected" not in verdict["error_context"]["display_message"]
     unwrapped = plugin._on_api_error_classification(provider=sy_settings.PROVIDER, status_code=502, error_body=body["error"])
     assert unwrapped["error_context"] == verdict["error_context"]
+    raised = type("APIStatusError", (Exception,), {"body": body["error"]})()
+    from_error = plugin._on_api_error_classification(provider=sy_settings.PROVIDER, status_code=502, error_body={},
+                                                     error_code=failure.TIERS_FAILED_CODE, error=raised)
+    assert from_error["error_context"] == verdict["error_context"]
     assert plugin._on_api_error_classification(provider="openai", status_code=502, error_body=body) is None
 
 

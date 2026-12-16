@@ -176,10 +176,12 @@ def _warn_refusal(problem: Optional[str]) -> None:
 
 
 def _on_api_error_classification(provider: Any = None, status_code: Any = None, error_code: Any = None,
-                                 error_body: Any = None, **_: Any) -> Optional[Dict[str, Any]]:
+                                 error_body: Any = None, error: Any = None, **_: Any) -> Optional[Dict[str, Any]]:
     """End the turn on a refusing sidecar's answer: retrying, rotating the key or falling back changes nothing.
     A turn whose tiers failed after Switchyard retried each is not retried either; Hermes may still fall back."""
-    # The OpenAI SDK hands Hermes the body's ``error`` object itself; other clients pass the whole body.
+    if not (isinstance(error_body, dict) and error_body):
+        error_body = getattr(error, "body", None)  # an OpenAI SDK error's parsed body
+    # The OpenAI SDK holds the body's ``error`` object itself; other clients pass the whole body.
     body_error = (error_body.get("error", error_body) if isinstance(error_body, dict) else None)
     code = error_code or (body_error.get("code") if isinstance(body_error, dict) else None)
     if str(provider or "") != sy_settings.PROVIDER:
