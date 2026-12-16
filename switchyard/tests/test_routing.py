@@ -25,7 +25,7 @@ import pytest
 pytest.importorskip("switchyard_rust.server")
 
 from plugins.switchyard import settings as sy_settings  # noqa: E402
-from plugins.switchyard import escalation, providers, sidecar, stages, tap  # noqa: E402
+from plugins.switchyard import escalation, failure, providers, sidecar, stages, tap  # noqa: E402
 from plugins.switchyard.tap import SELECTED_MODEL_HEADER  # noqa: E402
 
 from .mock_tiers import MockTier  # noqa: E402
@@ -502,11 +502,26 @@ def test_a_failed_turn_names_the_tool_calls_that_already_ran(vgr):
             "name": "terminal", "arguments": '{"command": "rm -f a.txt"}'}}]},
         {"role": "tool", "tool_call_id": "c1", "content": ""},
     ]})
-    assert response.status_code == 403
+    # The tiers' 401s, not Switchyard refusing Hermes's own key.
+    assert response.status_code == 502
     message = response.json()["error"]["message"]
     assert message.startswith(
         "Before this error, 1 tool call for this message had already run, and nothing was undone: terminal. ")
     assert "rm -f" not in message
+
+
+def test_a_turn_both_models_fail_names_each_error_without_retrying_each_tier_again(vgr):
+    _, client, local, cloud = vgr
+    local.status, cloud.status = 503, 500
+    started = time.monotonic()
+    response = _ask(client, "What is the capital of France?")
+    assert response.status_code >= 500, response.text
+    error = response.json()["error"]
+    assert error["message"].startswith("Both of Switchyard's models failed. Local model: HTTP 503: mock tier failure. "
+                                       "Cloud model: HTTP 500: mock tier failure.")
+    assert error["code"] == failure.TIERS_FAILED_CODE
+    assert len(local.requests) <= 2 and len(cloud.requests) <= 2, (len(local.requests), len(cloud.requests))
+    assert time.monotonic() - started < 20
 
 
 _NO_CREDIT = json.dumps({"error": {

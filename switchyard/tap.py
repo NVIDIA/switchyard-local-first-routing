@@ -563,8 +563,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if upstream is None:
             message = self.server.down.get(route) or f"the {route} model server is not running"
+            again = route in self.server.monitor.tier_failures(self.server.turn_of(self.headers.get(REQUEST_ID_HEADER)))
             self._note_unreachable(route, message)
-            self._send_json(503, {"error": message})
+            # 403: Switchyard goes straight to the other tier instead of retrying (see _proxy).
+            self._send_json(403 if again else 503, {"error": message})
             return
         length = int(self.headers.get("content-length") or 0)
         if length > _MAX_BODY_BYTES:
@@ -778,15 +780,23 @@ class _Handler(BaseHTTPRequestHandler):
                     if call is not None:
                         call_error = failure.http_cause(status, data)
                         no_credit = failure.out_of_credits(status, data)
-                        if no_credit or status == 401:
+                        # The turn already gave this tier its retry; a tier that keeps failing must not
+                        # hold the turn through every retry Switchyard would make.
+                        again = (status >= 500 or status == 408) and route in monitor.tier_failures(tier_turn)
+                        if no_credit or status == 401 or again:
                             # Switchyard retries a 429 and serves nothing in place of a 401 or 402; on a
                             # 403 it goes straight to the other tier, held steps included.
                             status = 403
                     elif preset is not None and failure.annotates(status):
                         refused = monitor.out_of_credits(turn_id)
-                        data = failure.annotate(data, body, refused)
+                        # Hermes backs off a 429 and retries it, which is still the right call.
+                        failing = None if refused or status == 429 else monitor.tier_failures(turn_id)
+                        data = failure.annotate(data, body, refused, failing)
                         if refused:
                             status = 402  # billing to Hermes, which does not retry it
+                        elif failing and status in (401, 403):
+                            # A tier's refusal, which the tap hands Switchyard as a 403, not Hermes's key.
+                            status = 502
                 self.send_response(status)
                 headers_sent = True
                 for key, value in response.headers.items():
@@ -851,10 +861,11 @@ class _Handler(BaseHTTPRequestHandler):
                     if not delivered:
                         status = 502  # the response broke off; what reached the caller is not a whole answer
                 else:
+                    again = not idle and call is not None and route in monitor.tier_failures(tier_turn)
                     status = 502
                     message = (_stall_message(int(_CLOUD_TIMEOUT.read)) if idle
                                else f"upstream unavailable: {type(error).__name__}")
-                    self._send_json(502, {"error": {"message": message}})
+                    self._send_json(403 if again else 502, {"error": {"message": message}})
         except (BrokenPipeError, ConnectionResetError):
             status = status if delivered else CLIENT_CLOSED
         finally:

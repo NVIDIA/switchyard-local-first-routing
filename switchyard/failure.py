@@ -24,6 +24,8 @@ import httpx
 
 from .settings import ROLES
 
+# The error code of a turn that failed because its tiers did, after Switchyard's own retries of each.
+TIERS_FAILED_CODE = "switchyard_models_failed"
 _MAX_NAMES = 4
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
 _MAX_PROVIDER_MESSAGE = 300
@@ -187,12 +189,25 @@ def note(body: Mapping[str, Any]) -> Optional[str]:
     return f"Before this error, {steps} for this message had already run, and nothing was undone: {listed}."
 
 
-def annotate(data: bytes, body: Mapping[str, Any], no_credit: Optional[Mapping[str, str]] = None) -> bytes:
+def failing_message(failing: Mapping[str, str]) -> Optional[str]:
+    """Why each tier failed the turn, as the chat shows it ahead of the error; ``failing`` is the
+    monitor's ``tier_failures``."""
+    lines = [f"{tier.capitalize()} model: {failing[tier].rstrip('.')}." for tier in ROLES if failing.get(tier)]
+    if not lines:
+        return None
+    lead = "Both of Switchyard's models failed." if len(lines) > 1 else "Switchyard's model failed."
+    return " ".join([lead, *lines])
+
+
+def annotate(data: bytes, body: Mapping[str, Any], no_credit: Optional[Mapping[str, str]] = None,
+             failing: Optional[Mapping[str, str]] = None) -> bytes:
     """``data``, a failed completion's JSON error, with :func:`note` ahead of its message, and a tier's
     lack of credit ahead of it too when that is what the turn ran into, quoting the provider unless the
-    message already does."""
+    message already does. Otherwise each failing tier's error goes there, and the error's code becomes
+    :data:`TIERS_FAILED_CODE`, which the plugin tells Hermes not to retry."""
+    failed = failing_message(failing) if failing and not no_credit else None
     text = " ".join(part for part in (
-        note(body), out_of_credits_message(no_credit) if no_credit else None,
+        note(body), out_of_credits_message(no_credit) if no_credit else None, failed,
     ) if part) or None
     if text is None:
         return data
@@ -207,4 +222,6 @@ def annotate(data: bytes, body: Mapping[str, Any], no_credit: Optional[Mapping[s
     if no_credit and no_credit["message"] not in message:
         text = f"{text} Its provider said: {no_credit['message']}"
     error["message"] = f"{text} {message}" if message else text
+    if failed:
+        error["code"] = TIERS_FAILED_CODE
     return json.dumps(payload).encode()

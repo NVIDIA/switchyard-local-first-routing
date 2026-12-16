@@ -23,7 +23,7 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from . import escalation
 from . import settings as sy_settings
@@ -177,10 +177,18 @@ def _warn_refusal(problem: Optional[str]) -> None:
 
 def _on_api_error_classification(provider: Any = None, status_code: Any = None, error_code: Any = None,
                                  error_body: Any = None, **_: Any) -> Optional[Dict[str, Any]]:
-    """End the turn on a refusing sidecar's answer: retrying, rotating the key or falling back changes nothing."""
+    """End the turn on a refusing sidecar's answer: retrying, rotating the key or falling back changes nothing.
+    A turn whose tiers failed after Switchyard retried each is not retried either; Hermes may still fall back."""
     body_error = error_body.get("error") if isinstance(error_body, dict) else None
     code = error_code or (body_error.get("code") if isinstance(body_error, dict) else None)
-    if str(provider or "") != sy_settings.PROVIDER or status_code != 403 or code != sy_settings.CONSENT_ERROR_CODE:
+    if str(provider or "") != sy_settings.PROVIDER:
+        return None
+    from . import failure
+
+    if code == failure.TIERS_FAILED_CODE:
+        return {"reason": "server_error", "retryable": False, "should_compress": False,
+                "should_rotate_credential": False, "should_fallback": True}
+    if status_code != 403 or code != sy_settings.CONSENT_ERROR_CODE:
         return None
     return {"reason": "unknown", "retryable": False, "should_compress": False,
             "should_rotate_credential": False, "should_fallback": False}
@@ -195,19 +203,45 @@ def _fetch_state() -> Optional[Dict[str, Any]]:
         return None
 
 
-def _show_in_cli(text: str) -> None:
+def _show_in_cli(text: str) -> bool:
+    """Print ``text`` in a classic CLI REPL running in this process; whether one was."""
     try:
         from prompt_toolkit.application import get_app_or_none
 
         from hermes_cli.cli_render import _cprint
     except ImportError:
-        return
+        return False
     app = get_app_or_none()
     # No running REPL means a one-shot `hermes chat -q`, whose stdout must hold only the answer.
-    if app is not None and getattr(app, "_is_running", False):
-        _cprint(f"\033[2m  {text}\033[0m")
+    if app is None or not getattr(app, "_is_running", False):
+        return False
+    _cprint(f"\033[2m  {text}\033[0m")
+    return True
 
 
+def _cli_shower(session_key: str) -> Callable[[str], None]:
+    """Where a classic CLI turn's notices go: its REPL when that runs in this process, else, as when
+    the gateway runs the turn, a card in the turn's conversation, which the CLI prints as a status line."""
+    def show(text: str) -> None:
+        post_card = getattr(_plugin_ctx, "post_card", None)
+        if _show_in_cli(text) or post_card is None or not session_key:
+            return
+        result = post_card({"text": text}, session_key=session_key)
+        if not (isinstance(result, dict) and result.get("ok")):
+            # consent_required until the user grants conversation.cards; `hermes switchyard watch` still shows it.
+            logger.debug("Switchyard notice not posted: %s", result)
+    return show
+
+
+def _session_key() -> str:
+    try:
+        from hermes_cli.plugin_session import session_key
+    except ImportError:  # a Hermes without the session accessors runs its CLI turns in this process
+        return ""
+    return session_key()
+
+
+_plugin_ctx: Any = None
 _cli_notice = escalation.CliNotice(_fetch_state, _show_in_cli)
 _turn_calls: "OrderedDict[tuple[str, str], list]" = OrderedDict()  # (session, turn) -> [first call's start, calls]
 _turn_calls_lock = threading.Lock()
@@ -228,7 +262,7 @@ def _on_post_api_request(provider: Any = None, base_url: Any = None, platform: A
             _turn_calls.popitem(last=False)
         turn_started = calls[0]
     if platform == "cli":
-        _cli_notice.watch(*key, turn_started)
+        _cli_notice.watch(*key, turn_started, show=_cli_shower(_session_key()))
 
 
 def _on_transform_llm_output(response_text: Any = None, session_id: Any = None, platform: Any = None,
@@ -920,6 +954,8 @@ def _forget_legacy_id() -> None:
 
 
 def register(ctx) -> None:
+    global _plugin_ctx
+    _plugin_ctx = ctx
     sy_settings.bind_context(ctx)
     _adopt_legacy_settings()
     _forget_legacy_id()

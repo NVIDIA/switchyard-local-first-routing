@@ -233,7 +233,8 @@ def alert_text(tier: str, alert: Mapping[str, Any], state: Mapping[str, Any]) ->
     calls = "Its last call" if failures == 1 else f"Its last {failures} calls"
     model = state.get(f"{tier}_model")
     name = f"{tier} model ({model})" if model else f"{tier} model"
-    return (f"Switchyard's {name} is failing. {calls} failed, the latest with: {alert.get('error') or 'an error'}."
+    error = (alert.get("error") or "an error").rstrip(".")
+    return (f"Switchyard's {name} is failing. {calls} failed, the latest with: {error}."
             f"{_consequence(tier, state)}")
 
 
@@ -257,19 +258,25 @@ class CliNotice:
         # Held from fetching a health snapshot to applying it, so an older one never follows a newer one.
         self._health_lock = threading.Lock()
 
-    def watch(self, session_id: str, turn_id: str, started_at: float) -> None:
-        """Check the request in the background, so the agent never waits on the sidecar."""
+    def watch(self, session_id: str, turn_id: str, started_at: float,
+              show: Optional[Callable[[str], None]] = None) -> None:
+        """Check the request in the background, so the agent never waits on the sidecar. ``show``, when
+        given, is where this turn's lines go instead of the notice's own."""
         threading.Thread(
-            target=self._check_quietly, args=(session_id, turn_id, started_at), daemon=True, name="switchyard-notice"
+            target=self._check_quietly, args=(session_id, turn_id, started_at, show), daemon=True,
+            name="switchyard-notice",
         ).start()
 
-    def _check_quietly(self, session_id: str, turn_id: str, started_at: float) -> None:
+    def _check_quietly(self, session_id: str, turn_id: str, started_at: float,
+                       show: Optional[Callable[[str], None]] = None) -> None:
         try:
-            self.check(session_id, turn_id, started_at)
+            self.check(session_id, turn_id, started_at, show)
         except Exception:  # a failed notice must not print a traceback into the user's terminal
             logger.debug("Switchyard escalation notice failed", exc_info=True)
 
-    def check(self, session_id: str, turn_id: str, started_at: float) -> None:
+    def check(self, session_id: str, turn_id: str, started_at: float,
+              show: Optional[Callable[[str], None]] = None) -> None:
+        show = show or self._show
         found = wait_since(self._fetch_state, session_id, started_at)
         for change in (found or {}).get("changes") or []:
             key = f"{session_id}:{turn_id}:{_change_kind(change)}"
@@ -279,11 +286,11 @@ class CliNotice:
                 self._shown[key] = None
                 while len(self._shown) > _MAX_TRACKED:
                     self._shown.popitem(last=False)
-            self._show(notice_text(change))
+            show(notice_text(change))
         with self._health_lock:
-            self.check_health(self._fetch_state())
+            self.check_health(self._fetch_state(), show)
 
-    def check_health(self, state: Optional[Mapping[str, Any]]) -> None:
+    def check_health(self, state: Optional[Mapping[str, Any]], show: Optional[Callable[[str], None]] = None) -> None:
         """Show each tier that started failing since the last check, and each that answers again."""
         if state is None:
             return
@@ -302,4 +309,4 @@ class CliNotice:
                 elif not alert and self._failing.pop(tier, None) is not None:
                     lines.append(recovered_text(tier, state))
         for line in lines:
-            self._show(line)
+            (show or self._show)(line)

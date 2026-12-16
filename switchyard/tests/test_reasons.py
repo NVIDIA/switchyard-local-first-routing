@@ -247,6 +247,28 @@ def test_a_cloud_error_served_to_the_user_is_named_as_one():
     assert "HTTP 400" in why["summary"]
 
 
+def test_a_turn_neither_model_answered_says_so_and_names_both_errors():
+    monitor = _monitor()
+    body = {"model": "x", "messages": [{"role": "user", "content": "x"}]}
+    turn = _turn(monitor)
+    monitor.end_call(monitor.begin_call("local", body, turn), status=503, usage=None, text="", tool_call=False,
+                     p_yes=None, error="HTTP 503: Loading model")
+    monitor.end_call(monitor.begin_call("cloud", body, turn), status=500, usage=None, text="", tool_call=False,
+                     p_yes=None, error="HTTP 500: Internal server error.")
+    monitor.record_decision({"reason": "local_unavailable", "branch": None, "served": "cloud", "session_id": "s1",
+                             "at": None})
+    monitor.end_turn(turn, status=500, served_model=None)
+    why = _finished(monitor, turn)["why"]
+    assert why["headline"] == "Local model unavailable, and the cloud model failed too"
+    assert why["summary"].endswith("and the cloud model failed too, so nothing answered.")
+    assert why["error"] == "local model: HTTP 503: Loading model; cloud model: HTTP 500: Internal server error"
+
+    paused = _turn(monitor)
+    monitor.record_decision({"reason": "breaker_open", "branch": None, "served": "cloud", "session_id": "s1", "at": None})
+    monitor.end_turn(paused, status=503, served_model=None)
+    assert _finished(monitor, paused)["why"]["headline"] == "Local model paused, and nothing answered"
+
+
 def test_an_empty_prompt_has_its_own_explanation():
     monitor = _monitor()
     turn = _turn(monitor)

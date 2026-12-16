@@ -590,7 +590,7 @@
             (tier === "local" ? "Local" : "Cloud") + " model failing: " + data.config[tier].model + ". " +
             (alert.failures > 1 ? "Its last " + alert.failures + " calls failed" : "Its last call failed") +
             (alert.at ? " (latest " + ago(alert.at, data.state.now) + ")" : "") + ": " +
-            (alert.error || "an error") + "." + consequence);
+            (alert.error || "an error").replace(/\.+$/, "") + "." + consequence);
         }) : null,
         data && data.configured ? (data.config.warnings || []).map(function (w, i) {
           return h("div", { key: i, className: "sy-warning" }, w);

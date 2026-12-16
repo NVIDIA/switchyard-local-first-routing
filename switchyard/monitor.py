@@ -313,6 +313,19 @@ class Monitor:
             turn = self._active.get(turn_id) if turn_id is not None else None
             return turn["out_of_credits"] if turn is not None else None
 
+    def tier_failures(self, turn_id: Optional[int]) -> Dict[str, str]:
+        """Per tier, why the running turn ``turn_id``'s calls to it are failing: the latest failed call's
+        error, for each tier that has not answered since."""
+        failures: Dict[str, str] = {}
+        with self._lock:
+            turn = self._active.get(turn_id) if turn_id is not None else None
+            for call in (turn or {}).get("stages") or ():
+                if call["status"] == "ok":
+                    failures.pop(call["tier"], None)
+                elif call.get("error"):
+                    failures[call["tier"]] = call["error"]
+        return failures
+
     def note_cloud_stall(self, turn_id: Optional[int], seconds: int) -> None:
         """Record that the cloud tier went silent for ``seconds`` on a call of the running turn ``turn_id``."""
         with self._lock:

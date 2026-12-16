@@ -73,6 +73,9 @@ def test_a_failed_tier_call_is_worded_by_its_status_or_connection():
     keyed = "https://user:secret@llm.example.com/v1/chat/completions"
     assert failure.connection_cause(httpx.ConnectError("refused"), keyed) == "could not connect to llm.example.com"
     assert failure.unfinished_cause(url) == "127.0.0.1:8080 ended the stream before the response finished"
+    assert failure.failing_message({"cloud": "HTTP 500.", "local": "HTTP 503: Loading model"}) == (
+        "Both of Switchyard's models failed. Local model: HTTP 503: Loading model. Cloud model: HTTP 500.")
+    assert failure.failing_message({"cloud": "HTTP 401"}) == "Switchyard's model failed. Cloud model: HTTP 401."
     assert [failure.endpoint_failure(s) for s in (400, 401, 404, 413, 429, 499, 500)] == [
         False, True, True, False, True, False, True]
 

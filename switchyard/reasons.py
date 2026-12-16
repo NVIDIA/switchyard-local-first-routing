@@ -162,6 +162,23 @@ def _with_error(summary: str, error: Optional[str], lead: str) -> str:
     return f"{summary} {lead}: {error.rstrip('.')}." if error else summary
 
 
+def _nothing_answered(turn: Mapping[str, Any], reason: str, served: Optional[str],
+                      alerts: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """A turn VGR sent to the cloud because the local model failed, that then failed too."""
+    local = _tier_error(turn, "local", alerts)
+    cloud = _tier_error(turn, "cloud", None)
+    paused = reason == "breaker_open"
+    headline = "Local model paused" if paused else "Local model unavailable"
+    why = ("Several recent local calls failed or timed out, so VGR is skipping the local model for a while"
+           if paused else "The local model server returned an error or could not be reached")
+    if cloud:
+        headline, then = f"{headline}, and the cloud model failed too", "the cloud model failed too, so nothing answered"
+    else:
+        headline, then = f"{headline}, and nothing answered", "Switchyard did not get an answer from the cloud model either"
+    errors = "; ".join(f"{tier} model: {error.rstrip('.')}" for tier, error in (("local", local), ("cloud", cloud)) if error)
+    return _result(reason, served, headline, f"{why}, and {then}.", error=errors or None)
+
+
 def _decided(turn: Mapping[str, Any], branch: Optional[str], served: Optional[str], route: Mapping[str, Any]) -> Dict[str, Any]:
     found = checks(turn, branch)
     kind = _BRANCH_NAMES.get(branch or "", "the request")
@@ -261,6 +278,9 @@ def explain(
                        "VGR sent this step to the cloud model, but the cloud model returned an error or could not "
                        "be reached. The local model answered instead, and VGR did not check that answer.", error,
                        "The cloud call failed with"), error=error)
+    # http_499: the caller hung up, which is not the cloud model failing.
+    if reason in ("local_unavailable", "breaker_open") and turn.get("status") not in (None, "ok", "running", "http_499"):
+        return _nothing_answered(turn, reason, served, alerts)
     serve = _last(turn["stages"], stages.CLOUD_SERVE, "cloud")
     if served == "cloud" and serve is not None and str(serve.get("status")).startswith("http_"):
         refused = serve["status"].startswith("http_4")

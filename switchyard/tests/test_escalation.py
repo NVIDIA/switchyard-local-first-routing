@@ -184,6 +184,37 @@ def test_the_cli_says_once_when_a_tier_starts_failing_and_when_it_answers_again(
     notice.check_health({**restarted, "started_at": restarted["started_at"] + 1})
     assert len(shown) == 3
 
+    # A provider message that ends its sentence gets no second period.
+    alert = {"failures": 1, "error": "HTTP 401: Incorrect API key provided."}
+    assert "HTTP 401: Incorrect API key provided. Steps VGR" in escalation.alert_text("cloud", alert, {})
+
+
+def test_a_gateway_run_cli_turn_gets_its_lines_as_cards_in_its_conversation(monkeypatch):
+    import plugins.switchyard as plugin
+
+    posted = []
+
+    class Ctx:
+        def post_card(self, card, *, session_key=None):
+            posted.append((session_key, card))
+            return {"ok": True}
+
+    monkeypatch.setattr(plugin, "_plugin_ctx", Ctx())
+    plugin._cli_shower("agent:main:local:dm:s1")("Switchyard's local model (qwen) is failing.")
+    plugin._cli_shower("")("no conversation to post to")
+    assert posted == [("agent:main:local:dm:s1", {"text": "Switchyard's local model (qwen) is failing."})]
+
+
+def test_a_turn_its_tiers_failed_is_not_retried_by_hermes():
+    import plugins.switchyard as plugin
+    from plugins.switchyard import failure
+    from plugins.switchyard import settings as sy_settings
+
+    body = {"error": {"message": "Both of Switchyard's models failed.", "code": failure.TIERS_FAILED_CODE}}
+    verdict = plugin._on_api_error_classification(provider=sy_settings.PROVIDER, status_code=502, error_body=body)
+    assert verdict["reason"] == "server_error" and verdict["retryable"] is False
+    assert plugin._on_api_error_classification(provider="openai", status_code=502, error_body=body) is None
+
 
 def test_the_cli_notice_waits_for_the_request_and_shows_each_change_once(monkeypatch):
     monkeypatch.setattr(escalation, "_SETTLE_S", 0)

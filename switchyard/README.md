@@ -237,8 +237,15 @@ model` or `could not connect to 127.0.0.1:8080`, and the Monitor marks the call
 that failed.
 
 In the classic CLI, Switchyard prints a line when a model starts failing and
-another when it answers again. `hermes switchyard status` lists any model that
-is failing, and `hermes switchyard watch` prints the change as it happens.
+another when it answers again. When the turn runs in the Hermes gateway, these
+lines arrive as plugin cards after the turn, which needs the
+`conversation.cards` permission: grant it when installing, or with
+`hermes plugins enable nvidia-switchyard`. `hermes switchyard status` lists any
+model that is failing, and `hermes switchyard watch` prints the change as it
+happens.
+
+When both models fail, the error names each model's error, and Hermes does not
+retry the turn.
 
 Switchyard keeps its records in `<HERMES_HOME>/switchyard/`: `events.jsonl` has
 one line per turn (rotated to `events.jsonl.1` at 5 MB), and `sidecar.log` has

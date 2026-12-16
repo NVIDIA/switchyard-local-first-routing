@@ -321,7 +321,7 @@ function TierAlerts({ state }) {
         { className: 'rounded-md border border-destructive/60 px-3 py-2 text-xs text-destructive', key: tier },
         `${name} failing: ${state.config[tier].model}. ${calls}` +
           (monitor.now && alert.at ? ` (latest ${ago(alert.at, monitor.now)})` : '') +
-          `: ${alert.error || 'an error'}.${consequence}`
+          `: ${(alert.error || 'an error').replace(/\.+$/, '')}.${consequence}`
       )
     })
 }
@@ -1819,22 +1819,24 @@ function RouteMarker({ attrs }) {
     .filter(Boolean)
     .join('\n')
 
+  // The error goes on its own line, so a provider's long message never pushes the reason out of view.
   return h(
     'div',
-    {
-      className: 'not-prose my-1 flex min-w-0 items-center gap-2 border-y border-border/60 px-1 py-1 text-xs',
-      title: title || undefined
-    },
-    h('span', { className: 'size-1.5 shrink-0 rounded-full', style: tierBg(tier) }),
-    h('span', { className: 'shrink-0 font-semibold', style: tierText(tier) }, `${verb} ${model}`),
-    where ? h('span', { className: 'shrink-0 text-muted-foreground' }, where) : null,
-    reason ? h('span', { className: 'min-w-0 truncate text-muted-foreground' }, reason) : null,
-    error ? h('span', { className: 'min-w-0 truncate text-destructive' }, error) : null,
+    { className: 'not-prose my-1 border-y border-border/60 px-1 py-1 text-xs', title: title || undefined },
     h(
-      Button,
-      { className: 'ml-auto shrink-0', onClick: openMonitor, size: 'xs', type: 'button', variant: 'text' },
-      'Why?'
-    )
+      'div',
+      { className: 'flex min-w-0 items-center gap-2' },
+      h('span', { className: 'size-1.5 shrink-0 rounded-full', style: tierBg(tier) }),
+      h('span', { className: 'shrink-0 font-semibold', style: tierText(tier) }, `${verb} ${model}`),
+      where ? h('span', { className: 'shrink-0 text-muted-foreground' }, where) : null,
+      reason ? h('span', { className: 'min-w-0 truncate text-muted-foreground' }, reason) : null,
+      h(
+        Button,
+        { className: 'ml-auto shrink-0', onClick: openMonitor, size: 'xs', type: 'button', variant: 'text' },
+        'Why?'
+      )
+    ),
+    error ? h('p', { className: 'line-clamp-2 break-words pl-3.5 font-mono text-destructive' }, error) : null
   )
 }
 
