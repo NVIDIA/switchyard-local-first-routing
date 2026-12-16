@@ -517,8 +517,8 @@ def test_a_turn_both_models_fail_names_each_error_without_retrying_each_tier_aga
     response = _ask(client, "What is the capital of France?")
     assert response.status_code >= 500, response.text
     error = response.json()["error"]
-    assert error["message"].startswith("Both of Switchyard's models failed. Local model: HTTP 503: mock tier failure. "
-                                       "Cloud model: HTTP 500: mock tier failure.")
+    assert error["message"] == ("Both of Switchyard's models failed. Local model: HTTP 503: mock tier failure. "
+                                "Cloud model: HTTP 500: mock tier failure.")
     assert error["code"] == failure.TIERS_FAILED_CODE
     assert len(local.requests) <= 2 and len(cloud.requests) <= 2, (len(local.requests), len(cloud.requests))
     assert time.monotonic() - started < 20

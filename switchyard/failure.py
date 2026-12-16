@@ -221,7 +221,8 @@ def annotate(data: bytes, body: Mapping[str, Any], no_credit: Optional[Mapping[s
     message = error.get("message") if isinstance(error.get("message"), str) else ""
     if no_credit and no_credit["message"] not in message:
         text = f"{text} Its provider said: {no_credit['message']}"
-    error["message"] = f"{text} {message}" if message else text
+    # Switchyard's own message is the last provider's raw error body, which ``failed`` already quotes.
+    error["message"] = f"{text} {message}" if message and not failed else text
     if failed:
         error["code"] = TIERS_FAILED_CODE
     return json.dumps(payload).encode()
